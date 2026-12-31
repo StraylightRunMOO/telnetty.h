@@ -461,6 +461,9 @@ typedef struct {
     char* selected_charset;             /**< Selected character set (owned) */
     bool negotiation_complete;          /**< Negotiation is complete */
     bool request_sent;                  /**< SB REQUEST already sent once */
+    bool request_pending;               /**< Awaiting response to our offer */
+    bool passive;                       /**< Client responder, never initiates REQUEST */
+    bool refused;                       /**< Rejected or disabled */
 } telnetty_charset_data_t;
 
 #ifdef TELNETTY_OPTIONS_IMPLEMENTATION
@@ -500,6 +503,13 @@ static TELNETTY_UNUSED int telnetty_enable_charset(
  * @return Selected charset or NULL if not negotiated
  */
 static TELNETTY_UNUSED const char* telnetty_get_charset(telnetty_context_t* ctx);
+
+/* Client responder for a server's WILL/REQUEST. Copies names, defaults to
+ * UTF-8 on an empty list. Names are printable ASCII, semicolon-free,
+ * total offer <= 512 bytes; owner thread only. */
+static TELNETTY_UNUSED int telnetty_enable_charset_client(telnetty_context_t* ctx,
+    const char* const* charsets, size_t count);
+static TELNETTY_UNUSED bool telnetty_charset_refused(telnetty_context_t* ctx);
 
 /* ============================================================================
  * End of Record Option (RFC 885)
@@ -750,21 +760,26 @@ static TELNETTY_UNUSED void telnetty_ttype_data_free(void* p) {
 
 static TELNETTY_UNUSED int telnetty_enable_ttype(telnetty_context_t* ctx, size_t max_type_length) {
     if (!ctx) return -1;
-    
-    telnetty_terminal_type_data_t* ttype_data = (telnetty_terminal_type_data_t*)TELNETTY_OPTIONS_MALLOC(
-        sizeof(telnetty_terminal_type_data_t)
-    );
-    if (!ttype_data) return -1;
-    
-    memset(ttype_data, 0, sizeof(telnetty_terminal_type_data_t));
-    ttype_data->max_length = max_type_length > 0 ? max_type_length : 64;
-
-    /* Server typically DO TTYPE (ask client), not WILL. */
-    telnetty_set_option_support(ctx, TELNETTY_TELOPT_TTYPE, 0, 1);
-    telnetty_register_option(ctx, TELNETTY_TELOPT_TTYPE, telnetty_ttype_handler, NULL);
-    telnetty_register_sb_handler(ctx, TELNETTY_TELOPT_TTYPE, telnetty_ttype_sb_handler, NULL);
-    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_TTYPE, ttype_data, telnetty_ttype_data_free);
-    return telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_TTYPE);
+    telnetty_option_t* opt = telnetty_ensure_option(ctx, TELNETTY_TELOPT_TTYPE);
+    if (!opt) return -1;
+    if (opt->user_data || opt->handler || opt->sb_handler) {
+        return opt->sb_handler == telnetty_ttype_sb_handler ?
+            telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_TTYPE) : -1;
+    }
+    telnetty_terminal_type_data_t* td = (telnetty_terminal_type_data_t*)TELNETTY_OPTIONS_MALLOC(sizeof(*td));
+    if (!td) return -1;
+    memset(td, 0, sizeof(*td));
+    td->max_length = max_type_length ? max_type_length : 64;
+    if (telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_TTYPE) < 0) {
+        TELNETTY_OPTIONS_FREE(td);
+        return -1;
+    }
+    opt->support_us = 0;
+    opt->support_him = 1;
+    opt->handler = telnetty_ttype_handler;
+    opt->sb_handler = telnetty_ttype_sb_handler;
+    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_TTYPE, td, telnetty_ttype_data_free);
+    return 0;
 }
 
 static TELNETTY_UNUSED int telnetty_query_terminal_type(telnetty_context_t* ctx) {
@@ -792,10 +807,9 @@ static TELNETTY_UNUSED void telnetty_naws_handler(
     uint8_t command,
     void* user_data
 ) {
-    (void)command;
-    (void)user_data;
     if (!ctx || option != TELNETTY_TELOPT_NAWS) return;
-    /* NAWS carries its data in subnegotiation; see telnetty_naws_sb_handler. */
+    telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)user_data;
+    if (command == TELNETTY_WONT && wd) wd->size_received = false;
 }
 
 /* IAC SB NAWS <w16> <h16> IAC SE. The core parser has already collapsed
@@ -807,9 +821,8 @@ static TELNETTY_UNUSED void telnetty_naws_sb_handler(
     size_t length,
     void* user_data
 ) {
-    (void)option;
     telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)user_data;
-    if (!wd) return;
+    if (!wd || telnetty_get_option_state(ctx, option, false) != TELNETTY_Q_YES) return;
     if (length != 4) {
         telnetty_report_error(ctx, TELNETTY_ERR_PROTOCOL, "NAWS payload is not 4 bytes");
         return;
@@ -825,16 +838,25 @@ static TELNETTY_UNUSED void telnetty_naws_data_free(void* p) {
 
 static TELNETTY_UNUSED int telnetty_enable_naws(telnetty_context_t* ctx) {
     if (!ctx) return -1;
-    telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)TELNETTY_OPTIONS_MALLOC(
-        sizeof(telnetty_window_size_data_t));
+    telnetty_option_t* opt = telnetty_ensure_option(ctx, TELNETTY_TELOPT_NAWS);
+    if (!opt) return -1;
+    if (opt->user_data || opt->handler || opt->sb_handler) {
+        return opt->sb_handler == telnetty_naws_sb_handler ?
+            telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_NAWS) : -1;
+    }
+    telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)TELNETTY_OPTIONS_MALLOC(sizeof(*wd));
     if (!wd) return -1;
     memset(wd, 0, sizeof(*wd));
-    /* Server asks client for window size (DO), does not WILL NAWS. */
-    telnetty_set_option_support(ctx, TELNETTY_TELOPT_NAWS, 0, 1);
-    telnetty_register_option(ctx, TELNETTY_TELOPT_NAWS, telnetty_naws_handler, NULL);
-    telnetty_register_sb_handler(ctx, TELNETTY_TELOPT_NAWS, telnetty_naws_sb_handler, NULL);
+    if (telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_NAWS) < 0) {
+        TELNETTY_OPTIONS_FREE(wd);
+        return -1;
+    }
+    opt->support_us = 0;
+    opt->support_him = 1;
+    opt->handler = telnetty_naws_handler;
+    opt->sb_handler = telnetty_naws_sb_handler;
     telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_NAWS, wd, telnetty_naws_data_free);
-    return telnetty_send_option(ctx, TELNETTY_DO, TELNETTY_TELOPT_NAWS);
+    return 0;
 }
 
 static TELNETTY_UNUSED int telnetty_get_window_size(
@@ -846,7 +868,7 @@ static TELNETTY_UNUSED int telnetty_get_window_size(
     telnetty_option_t* opt = ctx->options[TELNETTY_TELOPT_NAWS];
     if (!opt || opt->sb_handler != telnetty_naws_sb_handler || !opt->user_data) return -1;
     telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)opt->user_data;
-    if (!wd->size_received) return -1;
+    if (!wd->size_received || telnetty_get_option_state(ctx, TELNETTY_TELOPT_NAWS, false) != TELNETTY_Q_YES) return -1;
     if (width) *width = wd->width;
     if (height) *height = wd->height;
     return 0;
@@ -1162,125 +1184,154 @@ static TELNETTY_UNUSED void telnetty_charset_sb_handler(
     void* user_data
 );
 
-/* Emit IAC SB CHARSET REQUEST ;UTF-8 IAC SE once. */
-static TELNETTY_UNUSED void telnetty_charset_send_request(
-    telnetty_context_t* ctx,
-    telnetty_charset_data_t* cd
-) {
-    if (!ctx || !cd || cd->request_sent || cd->negotiation_complete)
-        return;
-
-    const char* name = "UTF-8";
-    if (cd->charset_count > 0 && cd->supported_charsets && cd->supported_charsets[0])
-        name = cd->supported_charsets[0];
-
-    /* REQUEST + sep(';') + name */
-    size_t nlen = strlen(name);
-    uint8_t buf[64];
-    if (nlen + 2 > sizeof(buf)) return;
+/* RFC 2066: server's WILL permits one REQUEST with separator-delimited
+ * alternatives. Keep the responder passive to avoid crossed requests. */
+#define TELNETTY_CHARSET_OFFER_MAX 512u
+static TELNETTY_UNUSED bool telnetty__charset_name(const char* name) {
+    if (!name || !*name) return false;
+    for (const unsigned char* p = (const unsigned char*)name; *p; ++p)
+        if (*p < 33 || *p > 126 || *p == ';') return false;
+    return true;
+}
+static TELNETTY_UNUSED bool telnetty__charset_equal(const char* name, const uint8_t* p, size_t n) {
+    if (strlen(name) != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char a = (unsigned char)name[i], b = p[i];
+        if (a >= 'a' && a <= 'z') a = (unsigned char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (unsigned char)(b - 'a' + 'A');
+        if (a != b) return false;
+    }
+    return true;
+}
+static TELNETTY_UNUSED char* telnetty__charset_copy(const char* name) {
+    size_t n = strlen(name) + 1;
+    char* copy = (char*)TELNETTY_OPTIONS_MALLOC(n);
+    if (copy) memcpy(copy, name, n);
+    return copy;
+}
+static TELNETTY_UNUSED const char* telnetty__charset_match(telnetty_charset_data_t* cd,
+    const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < cd->charset_count; ++i)
+        if (telnetty__charset_equal(cd->supported_charsets[i], p, n)) return cd->supported_charsets[i];
+    return NULL;
+}
+static TELNETTY_UNUSED void telnetty_charset_send_request(telnetty_context_t* ctx,
+    telnetty_charset_data_t* cd) {
+    if (!cd || cd->passive || cd->request_sent || cd->negotiation_complete) return;
+    uint8_t buf[TELNETTY_CHARSET_OFFER_MAX];
+    size_t off = 2;
     buf[0] = TELNETTY_CHARSET_REQUEST;
     buf[1] = ';';
-    memcpy(buf + 2, name, nlen);
-
-    if (telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_CHARSET, buf, nlen + 2) == 0)
+    for (size_t i = 0; i < cd->charset_count; ++i) {
+        size_t n = strlen(cd->supported_charsets[i]);
+        if (i) buf[off++] = ';';
+        memcpy(buf + off, cd->supported_charsets[i], n);
+        off += n;
+    }
+    if (telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_CHARSET, buf, off) == 0) {
         cd->request_sent = true;
+        cd->request_pending = true;
+    } else telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "CHARSET REQUEST could not be queued");
 }
-
-static TELNETTY_UNUSED void telnetty_charset_handler(
-    telnetty_context_t* ctx,
-    uint8_t option,
-    uint8_t command,
-    void* user_data
-) {
+static TELNETTY_UNUSED void telnetty_charset_handler(telnetty_context_t* ctx,
+    uint8_t option, uint8_t command, void* user_data) {
     if (!ctx || option != TELNETTY_TELOPT_CHARSET) return;
     telnetty_charset_data_t* cd = (telnetty_charset_data_t*)user_data;
     if (!cd) return;
-
-    /* DO = peer accepted our WILL (we are enabled). WILL = peer offered. */
-    if (command == TELNETTY_DO || command == TELNETTY_WILL) {
+    if (command == TELNETTY_DO &&
+        telnetty_get_option_state(ctx, option, true) == TELNETTY_Q_YES) {
+        if (cd->refused) { cd->refused = false; cd->request_sent = false; }
         telnetty_charset_send_request(ctx, cd);
+    } else if ((command == TELNETTY_WONT || command == TELNETTY_DONT) &&
+        telnetty_get_option_state(ctx, option, true) != TELNETTY_Q_YES &&
+        telnetty_get_option_state(ctx, option, false) != TELNETTY_Q_YES) {
+        TELNETTY_OPTIONS_FREE(cd->selected_charset);
+        cd->selected_charset = NULL;
+        cd->negotiation_complete = false;
+        cd->request_pending = false;
+        cd->request_sent = false;
+        cd->refused = true;
     }
 }
-
 static TELNETTY_UNUSED void telnetty_charset_sb_handler(
-    telnetty_context_t* ctx,
-    uint8_t option,
-    const uint8_t* data,
-    size_t length,
-    void* user_data
-) {
-    if (!ctx || option != TELNETTY_TELOPT_CHARSET || !data || length < 1)
-        return;
+    telnetty_context_t* ctx, uint8_t option, const uint8_t* data,
+    size_t length, void* user_data) {
     telnetty_charset_data_t* cd = (telnetty_charset_data_t*)user_data;
-    if (!cd) return;
-
+    if (!ctx || !cd || option != TELNETTY_TELOPT_CHARSET || !data || !length) return;
+    if (telnetty_get_option_state(ctx, option, true) != TELNETTY_Q_YES &&
+        telnetty_get_option_state(ctx, option, false) != TELNETTY_Q_YES) return;
     uint8_t sub = data[0];
-    if (sub == TELNETTY_CHARSET_ACCEPTED && length >= 2) {
-        size_t n = length - 1;
-        /* Validate the peer's chosen charset is one we actually offered.
-         * A malicious peer could otherwise store any string into
-         * cd->selected_charset which telnetty_get_charset() returns. */
-        int accepted = 0;
-        if (cd->supported_charsets && cd->charset_count > 0) {
-            for (size_t i = 0; i < cd->charset_count; i++) {
-                const char* s = cd->supported_charsets[i];
-                if (s && strlen(s) == n && memcmp(s, data + 1, n) == 0) {
-                    accepted = 1;
+    if (sub == TELNETTY_CHARSET_ACCEPTED) {
+        if (!cd->request_pending || length < 2) return;
+        const char* choice = telnetty__charset_match(cd, data + 1, length - 1);
+        if (!choice) {
+            telnetty_report_error(ctx, TELNETTY_ERR_CHARSET_UNSUPPORTED, "Peer selected unoffered charset");
+            return;
+        }
+        char* copy = telnetty__charset_copy(choice);
+        if (!copy) {
+            telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "CHARSET selection allocation failed");
+            return;
+        }
+        TELNETTY_OPTIONS_FREE(cd->selected_charset);
+        cd->selected_charset = copy;
+        cd->negotiation_complete = true;
+        cd->request_pending = false;
+        cd->refused = false;
+    } else if (sub == TELNETTY_CHARSET_REJECTED) {
+        if (length != 1 || !cd->request_pending) return;
+        cd->request_pending = false;
+        cd->refused = true;
+        cd->negotiation_complete = false;
+        TELNETTY_OPTIONS_FREE(cd->selected_charset);
+        cd->selected_charset = NULL;
+    } else if (sub == TELNETTY_CHARSET_REQUEST) {
+        if (cd->negotiation_complete) return; /* Legacy repeated REQUEST silence */
+        const char* choice = NULL;
+        size_t start = 2, n = 0;
+        /* In a crossed exchange, the initiator retains its own pending
+         * request. Passive peers select the first mutually supported name. */
+        if (!cd->request_pending && length > 2 && data[1] >= 33 && data[1] <= 126) {
+            for (size_t i = 2; i <= length; ++i) {
+                if (i < length && data[i] != data[1]) continue;
+                if (i > start && (choice = telnetty__charset_match(cd, data + start, i - start))) {
+                    n = i - start;
                     break;
                 }
+                start = i + 1;
             }
-        } else {
-            /* No offered list means we accept any peer selection. */
-            accepted = 1;
         }
-        if (accepted) {
-            char* sel = (char*)TELNETTY_OPTIONS_MALLOC(n + 1);
-            if (sel) {
-                memcpy(sel, data + 1, n);
-                sel[n] = '\0';
-                if (cd->selected_charset)
-                    TELNETTY_OPTIONS_FREE(cd->selected_charset);
-                cd->selected_charset = sel;
-            }
-            cd->negotiation_complete = true;
-            cd->request_sent = true;
-        } else {
-            telnetty_report_error(ctx, TELNETTY_ERR_CHARSET_UNSUPPORTED,
-                                  "Peer ACCEPTED an unoffered charset");
+        if (!choice) {
+            const uint8_t rej = TELNETTY_CHARSET_REJECTED;
+            if (telnetty_send_subnegotiation(ctx, option, &rej, 1) == 0 && !cd->request_pending)
+                cd->refused = true;
+            return;
         }
-    } else if (sub == TELNETTY_CHARSET_TTABLE_IS
-            || sub == TELNETTY_CHARSET_TTABLE_REJECTED
-            || sub == TELNETTY_CHARSET_TTABLE_ACK
-            || sub == TELNETTY_CHARSET_TTABLE_NAK) {
-        /* We do not implement translation tables (RFC 2066 §3.2). Reply
-         * with TTABLE-REJECTED so the peer stops offering them; without
-         * this the peer sees silence and may retry indefinitely. */
-        uint8_t rej = TELNETTY_CHARSET_TTABLE_REJECTED;
-        telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_CHARSET, &rej, 1);
-    } else if (sub == TELNETTY_CHARSET_REQUEST) {
-        /* Peer requests a charset — accept UTF-8 once. */
-        if (!cd->negotiation_complete) {
-            static const uint8_t acc[] = {
-                TELNETTY_CHARSET_ACCEPTED,
-                'U', 'T', 'F', '-', '8'
-            };
-            telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_CHARSET,
-                                         acc, sizeof(acc));
-            if (cd->selected_charset)
-                TELNETTY_OPTIONS_FREE(cd->selected_charset);
-            cd->selected_charset = (char*)TELNETTY_OPTIONS_MALLOC(6);
-            if (cd->selected_charset)
-                memcpy(cd->selected_charset, "UTF-8", 6);
-            cd->negotiation_complete = true;
-            cd->request_sent = true;
+        char* copy = telnetty__charset_copy(choice);
+        if (!copy) {
+            telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "CHARSET selection allocation failed");
+            return;
         }
-        /* Already complete: silent — never re-ACCEPT. */
-    } else if (sub == TELNETTY_CHARSET_REJECTED) {
-        cd->negotiation_complete = false;
-        /* Do NOT clear request_sent — avoids re-REQUEST storms. */
+        uint8_t reply[TELNETTY_CHARSET_OFFER_MAX];
+        reply[0] = TELNETTY_CHARSET_ACCEPTED;
+        memcpy(reply + 1, data + start, n);
+        if (telnetty_send_subnegotiation(ctx, option, reply, n + 1) < 0) {
+            TELNETTY_OPTIONS_FREE(copy);
+            telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "CHARSET ACCEPTED could not be queued");
+            return;
+        }
+        TELNETTY_OPTIONS_FREE(cd->selected_charset);
+        cd->selected_charset = copy;
+        cd->negotiation_complete = true;
+        cd->request_sent = true;
+        cd->refused = false;
+    } else if (sub == TELNETTY_CHARSET_TTABLE_IS) {
+        const uint8_t rej = TELNETTY_CHARSET_TTABLE_REJECTED;
+        (void)telnetty_send_subnegotiation(ctx, option, &rej, 1);
     }
+    /* ACK / NAK / REJECTED translation table messages are terminal;
+     * responding to them would create a rejection loop. */
 }
-
 static TELNETTY_UNUSED void telnetty_charset_data_free(void* p) {
     telnetty_charset_data_t* cd = (telnetty_charset_data_t*)p;
     if (!cd) return;
@@ -1292,54 +1343,66 @@ static TELNETTY_UNUSED void telnetty_charset_data_free(void* p) {
     TELNETTY_OPTIONS_FREE(cd->selected_charset);
     TELNETTY_OPTIONS_FREE(cd);
 }
-
-static TELNETTY_UNUSED int telnetty_enable_charset(
-    telnetty_context_t* ctx,
-    const char* const* charsets,
-    size_t count
-) {
+static TELNETTY_UNUSED int telnetty__enable_charset_role(telnetty_context_t* ctx,
+    const char* const* charsets, size_t count, bool passive) {
     if (!ctx) return -1;
-
-    telnetty_charset_data_t* cd = (telnetty_charset_data_t*)TELNETTY_OPTIONS_MALLOC(
-        sizeof(telnetty_charset_data_t)
-    );
+    const char* defaults[] = {"UTF-8"};
+    if (!count) { charsets = defaults; count = 1; }
+    if (!charsets || count > TELNETTY_CHARSET_OFFER_MAX / 2u) return -1;
+    size_t offer_len = 2;
+    for (size_t i = 0; i < count; ++i) {
+        if (!telnetty__charset_name(charsets[i])) return -1;
+        size_t n = strlen(charsets[i]);
+        if (i) ++offer_len;
+        if (offer_len > TELNETTY_CHARSET_OFFER_MAX || n > TELNETTY_CHARSET_OFFER_MAX - offer_len)
+            return -1;
+        offer_len += n;
+    }
+    telnetty_option_t* opt = telnetty_ensure_option(ctx, TELNETTY_TELOPT_CHARSET);
+    if (!opt || opt->user_data || opt->handler || opt->sb_handler) return -1;
+    telnetty_charset_data_t* cd = (telnetty_charset_data_t*)TELNETTY_OPTIONS_MALLOC(sizeof(*cd));
     if (!cd) return -1;
     memset(cd, 0, sizeof(*cd));
-
-    if (charsets && count > 0) {
-        cd->supported_charsets = (char**)TELNETTY_OPTIONS_MALLOC(
-            count * sizeof(char*)
-        );
-        if (cd->supported_charsets) {
-            cd->charset_count = count;
-            for (size_t i = 0; i < count; i++) {
-                size_t n = charsets[i] ? strlen(charsets[i]) : 0;
-                cd->supported_charsets[i] = (char*)TELNETTY_OPTIONS_MALLOC(n + 1);
-                if (cd->supported_charsets[i] && charsets[i])
-                    memcpy(cd->supported_charsets[i], charsets[i], n + 1);
-            }
-        }
+    cd->passive = passive;
+    cd->supported_charsets = (char**)TELNETTY_OPTIONS_MALLOC(count * sizeof(char*));
+    if (!cd->supported_charsets) { telnetty_charset_data_free(cd); return -1; }
+    for (size_t i = 0; i < count; ++i) {
+        char* copy = telnetty__charset_copy(charsets[i]);
+        if (!copy) { telnetty_charset_data_free(cd); return -1; }
+        cd->supported_charsets[cd->charset_count++] = copy;
     }
-
-    /* Support both sides; wire command + SB handlers into core option slot. */
-    telnetty_set_option_support(ctx, TELNETTY_TELOPT_CHARSET, 1, 1);
-    telnetty_register_option(ctx, TELNETTY_TELOPT_CHARSET,
-                             telnetty_charset_handler, cd);
-    telnetty_register_sb_handler(ctx, TELNETTY_TELOPT_CHARSET,
-                                 telnetty_charset_sb_handler, cd);
-    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_CHARSET, cd,
-                                  telnetty_charset_data_free);
-
-    /* Server offers WILL only (not DO) — one direction avoids dual REQUEST. */
-    return telnetty_send_option(ctx, TELNETTY_WILL, TELNETTY_TELOPT_CHARSET);
+    if (telnetty_send_option(ctx, passive ? TELNETTY_DO : TELNETTY_WILL, TELNETTY_TELOPT_CHARSET) < 0) {
+        telnetty_charset_data_free(cd);
+        return -1;
+    }
+    opt->support_us = !passive;
+    opt->support_him = 1; /* legacy servers accept peer WILL without sending another REQUEST */
+    opt->handler = telnetty_charset_handler;
+    opt->sb_handler = telnetty_charset_sb_handler;
+    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_CHARSET, cd, telnetty_charset_data_free);
+    return 0;
 }
-
+static TELNETTY_UNUSED int telnetty_enable_charset(telnetty_context_t* ctx,
+    const char* const* charsets, size_t count) {
+    return telnetty__enable_charset_role(ctx, charsets, count, false);
+}
+static TELNETTY_UNUSED int telnetty_enable_charset_client(telnetty_context_t* ctx,
+    const char* const* charsets, size_t count) {
+    return telnetty__enable_charset_role(ctx, charsets, count, true);
+}
+static TELNETTY_UNUSED telnetty_charset_data_t* telnetty__charset_of(telnetty_context_t* ctx) {
+    telnetty_option_t* opt = ctx ? ctx->options[TELNETTY_TELOPT_CHARSET] : NULL;
+    return opt && opt->sb_handler == telnetty_charset_sb_handler ?
+        (telnetty_charset_data_t*)opt->user_data : NULL;
+}
 static TELNETTY_UNUSED const char* telnetty_get_charset(telnetty_context_t* ctx) {
-    if (!ctx) return NULL;
-    telnetty_option_t* opt = ctx->options[TELNETTY_TELOPT_CHARSET];
-    if (!opt || !opt->user_data) return NULL;
-    telnetty_charset_data_t* cd = (telnetty_charset_data_t*)opt->user_data;
-    return cd->selected_charset;
+    telnetty_charset_data_t* cd = telnetty__charset_of(ctx);
+    if (!cd || !cd->negotiation_complete) return NULL;
+    return telnetty_is_option_enabled(ctx, TELNETTY_TELOPT_CHARSET) ? cd->selected_charset : NULL;
+}
+static TELNETTY_UNUSED bool telnetty_charset_refused(telnetty_context_t* ctx) {
+    telnetty_charset_data_t* cd = telnetty__charset_of(ctx);
+    return cd && cd->refused;
 }
 
 /* ============================================================================

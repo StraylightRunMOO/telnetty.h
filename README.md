@@ -64,7 +64,7 @@ BINARY, ECHO, SUPPRESS-GO-AHEAD, STATUS, TIMING-MARK, TERMINAL-TYPE, NAWS, TERMI
 | --- | --- | --- |
 | MSDP | Structured variable updates | Flat and nested callbacks |
 | GMCP | JSON package messages | You parse the JSON; we just deliver the text |
-| MTTS | Terminal capability reporting | Includes the three-cycle TTYPE exchange |
+| MTTS | Terminal capability reporting | Explicit server and client roles; three-cycle TTYPE exchange |
 | MSSP | Server status values | |
 | MXP | Inline tag tokenization | Reports tags; does not render or decide which ones are safe |
 | ZMP | NUL-delimited commands and arguments | Subnegotiation payloads |
@@ -76,6 +76,69 @@ BINARY, ECHO, SUPPRESS-GO-AHEAD, STATUS, TIMING-MARK, TERMINAL-TYPE, NAWS, TERMI
 | MNES | Standard MUD environment variables | Sent through NEW-ENVIRON |
 
 ANSI, 256-color, true-color, and selected OSC helpers live in the color module. StartTLS only signals the protocol transition; TLS itself belongs to your TLS library and your socket code. WebSocket framing is not here and is not coming.
+
+## Server-side capability readiness
+
+For a server that owns the transport and wants to resolve capabilities before
+its welcome banner, use the explicit negotiation helpers:
+
+```c
+const char* charsets[] = {"UTF-8", "US-ASCII"};
+telnetty_context_t* ctx = telnetty_create_compact(event_cb, user_data, 0, 0);
+if (!ctx)
+    return -1;
+if (telnetty_enable_mtts_server(ctx) < 0 ||
+    telnetty_enable_charset(ctx, charsets, 2) < 0 ||
+    telnetty_enable_naws(ctx) < 0) {
+    telnetty_destroy(ctx);
+    return -1;
+}
+/* Transport drains queued negotiation bytes, feeds incoming bytes and
+ * owns a bounded readiness deadline. No printable banner yet. */
+```
+
+- MTTS: `telnetty_mtts_complete` reports a settled server exchange; distinguish
+  an unknown mask from a known zero mask with `telnetty_mtts_flags_known`.
+  The separate terminal-name and client-name getters return borrowed strings,
+  valid until replaced or destroyed. A three-query legacy TTYPE exchange or
+  explicit TTYPE refusal settles without inventing capability bits.
+- CHARSET: the active server advertises its entire configured list; the
+  passive `telnetty_enable_charset_client` helper responds with a mutual name.
+  `telnetty_get_charset` is non-NULL after acceptance and
+  `telnetty_charset_refused` distinguishes refusal from pending. A selected
+  charset is a negotiated name, not a promise that the codec transcodes bytes.
+  Install each role once. Crossed active requests are declined rather than
+  silently replacing an outstanding request.
+- NAWS: the current dimensions are available after WILL and a valid four-byte
+  update; WONT invalidates them. A zero dimension is a valid reported value
+  (unspecified), not an 80x24 default.
+- The existing `TELNETTY_EVENT_SB` remains a raw, pre-handler event.
+  `TELNETTY_EVENT_SE` fires after the handler, so getters can be inspected
+  when publishing a capability snapshot or a resize notification. Neither
+  callback grants ownership of its payload, which is valid only during the
+  callback. A post-handler event means a frame was delimited, not necessarily
+  that its semantic contents were valid; check the getters.
+- Drain the queued negotiation bytes as usual. The caller, not Telnetty,
+  determines the deadline, conservative fallback policy, and when to release
+  printable output. A quiet client must not hold the banner forever.
+
+The compact constructor omits the legacy input buffer (input is borrowed
+during processing) and defaults both initial queues to 256 bytes. Queues
+still grow to the configured compile-time limit. It returns NULL on
+allocation failure or an invalid size. The original constructor is unchanged
+for applications that inspect the legacy input buffer. Link-time external
+synchronization is not provided: use one owner for each context, serialize
+calls, and never recursively feed or destroy the context from callbacks.
+
+Plain application data and complete SB frames are appended atomically on
+success; if the queue cannot accommodate the whole escaped frame, no bytes
+from that frame are committed. The input and output queue must not alias.
+Once a custom output filter fails or short-writes, retire the stream rather
+than retrying it: a stateful transform cannot in general roll back.
+Likewise, retire on a negative process return. The transport is responsible
+for partial socket writes and must not discard unwritten bytes. A malformed
+or oversized SB is discarded through its closing IAC SE without treating
+its tail as printable data.
 
 ## Build and tests
 

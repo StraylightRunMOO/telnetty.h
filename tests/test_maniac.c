@@ -139,35 +139,59 @@ static int    error_hits = 0;
 static int    unexpected_errors = 0;
 static int    last_error_code = 0;
 
-/* Independent five-state framing oracle, checked after each input chunk. */
-static telnetty_state_t model_state_byte(telnetty_state_t state, uint8_t byte) {
-    switch (state) {
+/* Independent framing oracle, checked after each input chunk. */
+typedef struct {
+    telnetty_state_t state;
+    size_t payload;
+    bool option;
+} framing_model_t;
+
+static void model_state_byte(framing_model_t* m, uint8_t byte) {
+    switch (m->state) {
         case TELNETTY_STATE_DATA:
-            return byte == TELNETTY_IAC ? TELNETTY_STATE_IAC : state;
+            if (byte == TELNETTY_IAC) m->state = TELNETTY_STATE_IAC;
+            break;
         case TELNETTY_STATE_IAC:
-            if (byte == TELNETTY_IAC) return TELNETTY_STATE_DATA;
             if (byte == TELNETTY_WILL || byte == TELNETTY_WONT ||
                 byte == TELNETTY_DO || byte == TELNETTY_DONT)
-                return TELNETTY_STATE_NEGOTIATION;
-            if (byte == TELNETTY_SB) return TELNETTY_STATE_SUBNEG;
-            return TELNETTY_STATE_DATA;
+                m->state = TELNETTY_STATE_NEGOTIATION;
+            else if (byte == TELNETTY_SB) {
+                m->state = TELNETTY_STATE_SUBNEG;
+                m->option = false;
+                m->payload = 0;
+            } else m->state = TELNETTY_STATE_DATA;
+            break;
         case TELNETTY_STATE_NEGOTIATION:
-            return TELNETTY_STATE_DATA;
+            m->state = TELNETTY_STATE_DATA;
+            break;
         case TELNETTY_STATE_SUBNEG:
-            return byte == TELNETTY_IAC ? TELNETTY_STATE_SUBNEG_IAC : state;
+            if (byte == TELNETTY_IAC) m->state = TELNETTY_STATE_SUBNEG_IAC;
+            else if (!m->option) m->option = true;
+            else if (++m->payload > TELNETTY_MAX_SB_LENGTH)
+                m->state = TELNETTY_STATE_SUBNEG_DISCARD;
+            break;
         case TELNETTY_STATE_SUBNEG_IAC:
-            if (byte == TELNETTY_SE) return TELNETTY_STATE_DATA;
-            return TELNETTY_STATE_SUBNEG;
+            if (byte == TELNETTY_SE) m->state = TELNETTY_STATE_DATA;
+            else if (byte == TELNETTY_IAC && m->option &&
+                     ++m->payload <= TELNETTY_MAX_SB_LENGTH)
+                m->state = TELNETTY_STATE_SUBNEG;
+            else m->state = TELNETTY_STATE_SUBNEG_DISCARD;
+            break;
+        case TELNETTY_STATE_SUBNEG_DISCARD:
+            if (byte == TELNETTY_IAC) m->state = TELNETTY_STATE_SUBNEG_DISCARD_IAC;
+            break;
+        case TELNETTY_STATE_SUBNEG_DISCARD_IAC:
+            m->state = byte == TELNETTY_SE ? TELNETTY_STATE_DATA : TELNETTY_STATE_SUBNEG_DISCARD;
+            break;
     }
-    return TELNETTY_STATE_DATA;
 }
 
 static int process_checked(telnetty_context_t* ctx, const uint8_t* bytes,
-                           size_t length, telnetty_state_t* model_state) {
+                           size_t length, framing_model_t* model) {
     if (telnetty_process(ctx, bytes, length) < 0) return -1;
     for (size_t i = 0; i < length; i++)
-        *model_state = model_state_byte(*model_state, bytes[i]);
-    return ctx->state == *model_state ? 0 : -2;
+        model_state_byte(model, bytes[i]);
+    return ctx->state == model->state ? 0 : -2;
 }
 
 static void err_cb(telnetty_context_t* ctx, telnetty_event_type_t ev,
@@ -212,7 +236,7 @@ static int walk(
 
     int prev = -1;
     int cur = (int)rng_range((uint32_t)n_syms);
-    telnetty_state_t model_state = TELNETTY_STATE_DATA;
+    framing_model_t model_state = {TELNETTY_STATE_DATA, 0, false};
     for (int s = 0; s < steps; s++) {
         const unsigned char* bytes = alpha[cur].bytes;
         size_t len = alpha[cur].length;

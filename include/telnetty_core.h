@@ -255,7 +255,9 @@ typedef enum {
     TELNETTY_STATE_IAC,                   /**< IAC received */
     TELNETTY_STATE_NEGOTIATION,           /**< Option negotiation */
     TELNETTY_STATE_SUBNEG,                /**< Subnegotiation */
-    TELNETTY_STATE_SUBNEG_IAC             /**< IAC during subnegotiation */
+    TELNETTY_STATE_SUBNEG_IAC,            /**< IAC during subnegotiation */
+    TELNETTY_STATE_SUBNEG_DISCARD,        /**< Discard rejected SB through IAC SE */
+    TELNETTY_STATE_SUBNEG_DISCARD_IAC     /**< IAC in discarded SB */
 } telnetty_state_t;
 
 /* ============================================================================
@@ -285,8 +287,8 @@ typedef enum {
     TELNETTY_EVENT_WONT,                  /**< WONT option negotiation */
     TELNETTY_EVENT_DO,                    /**< DO option negotiation */
     TELNETTY_EVENT_DONT,                  /**< DONT option negotiation */
-    TELNETTY_EVENT_SB,                    /**< Subnegotiation begin */
-    TELNETTY_EVENT_SE,                    /**< Subnegotiation end */
+    TELNETTY_EVENT_SB,                    /**< Complete SB payload, before option handler */
+    TELNETTY_EVENT_SE,                    /**< Same payload after option handler */
     TELNETTY_EVENT_ERROR,                 /**< Protocol error */
     TELNETTY_EVENT_TIMEOUT,               /**< Timeout event */
     TELNETTY_EVENT_CUSTOM_START = 100     /**< Custom events start here */
@@ -495,6 +497,7 @@ struct telnetty_context {
     /* out_buffer length as of the last sanctioned write. Only consulted
      * when TELNETTY_DEBUG_OUT_HOOK is defined (see telnetty_out_write). */
     size_t out_checked_len;
+    bool out_failed;                    /**< An output filter failed; retire stream */
 };
 
 /* Context flags */
@@ -521,6 +524,17 @@ static TELNETTY_UNUSED telnetty_context_t* telnetty_create(
     telnetty_event_callback_t event_cb,
     void* user_data
 );
+
+/* Compact context for consumers feeding borrowed input directly. No unused
+ * legacy in_buffer; 0 selects TELNETTY_SMALL_BUFFER_SIZE for each queue.
+ * Sizes are initial capacities, grow on demand up to MAX_BUFFER_SIZE.
+ * Returns NULL on invalid size/allocation failure. All data remains owned
+ * by the context; one owner thread, callbacks do not re-enter the parser. */
+static TELNETTY_UNUSED telnetty_context_t* telnetty_create_compact(
+    telnetty_event_callback_t event_cb, void* user_data,
+    size_t initial_output, size_t initial_sb
+);
+
 
 /**
  * Destroy a TELNET context and free all resources
@@ -1122,7 +1136,8 @@ static inline void telnetty__out_sync(telnetty_context_t* ctx) {
  * uncompressed MCCP2 start marker written just before the hook goes in.
  * Define TELNETTY_DEBUG_OUT_HOOK to assert that nothing else did. */
 static TELNETTY_UNUSED int telnetty_out_write(telnetty_context_t* ctx, const uint8_t* data, size_t len) {
-    if (!ctx || !data || len == 0) return 0;
+    if (!ctx || (!data && len) || len > (size_t)INT_MAX || ctx->out_failed) return -1;
+    if (!len) return 0;
 #ifdef TELNETTY_DEBUG_OUT_HOOK
     /* Not assert(): release builds define NDEBUG and would drop the check. */
     if (ctx->out_hook && ctx->out_buffer &&
@@ -1134,9 +1149,13 @@ static TELNETTY_UNUSED int telnetty_out_write(telnetty_context_t* ctx, const uin
     }
 #endif
     int rc;
-    if (ctx->out_hook)
+    if (ctx->out_hook) {
         rc = ctx->out_hook(ctx, data, len);
-    else
+        if (rc != (int)len) {
+            ctx->out_failed = true;
+            rc = -1;
+        }
+    } else
         rc = telnetty_buffer_append(ctx->out_buffer, data, len) < 0 ? -1 : (int)len;
     telnetty__out_sync(ctx);
     return rc;
@@ -1193,16 +1212,17 @@ static TELNETTY_UNUSED int telnetty_default_option_policy(
 }
 
 /* Raw 3-byte IAC command (bypasses Q-method — for internal use only). */
-static TELNETTY_UNUSED void telnetty_send_negotiate_raw(
+static TELNETTY_UNUSED int telnetty_send_negotiate_raw(
     telnetty_context_t* ctx,
     uint8_t command,
     uint8_t option
 ) {
     uint8_t sequence[3] = { TELNETTY_IAC, command, option };
-    if (telnetty_out_write(ctx, sequence, 3) < 0)
-        return;
+    if (telnetty_out_write(ctx, sequence, 3) != 3)
+        return -1;
     ctx->stats.bytes_sent += 3;
     ctx->stats.commands_sent++;
+    return 0;
 }
 
 static TELNETTY_UNUSED int telnetty_set_option_support(
@@ -1251,10 +1271,13 @@ static TELNETTY_UNUSED void telnetty_option_set_user_data(
  * Core API Implementation
  * ============================================================================ */
 
-static TELNETTY_UNUSED telnetty_context_t* telnetty_create(
-    telnetty_event_callback_t event_cb,
-    void* user_data
+static TELNETTY_UNUSED telnetty_context_t* telnetty__create(
+    telnetty_event_callback_t event_cb, void* user_data,
+    size_t initial_output, size_t initial_sb, bool legacy_input
 ) {
+    if (!initial_output || !initial_sb ||
+        initial_output > TELNETTY_MAX_BUFFER_SIZE || initial_sb > TELNETTY_MAX_BUFFER_SIZE)
+        return NULL;
     telnetty_context_t* ctx = (telnetty_context_t*)TELNETTY_MALLOC(sizeof(telnetty_context_t));
     if (!ctx) return NULL;
     
@@ -1266,23 +1289,36 @@ static TELNETTY_UNUSED telnetty_context_t* telnetty_create(
     ctx->state = TELNETTY_STATE_DATA;
     
     /* Initialize buffers */
-    ctx->in_buffer = telnetty_buffer_create(TELNETTY_INITIAL_BUFFER_SIZE);
-    ctx->out_buffer = telnetty_buffer_create(TELNETTY_INITIAL_BUFFER_SIZE);
-    ctx->sb_buffer = telnetty_buffer_create(TELNETTY_SMALL_BUFFER_SIZE);
-    
-    if (!ctx->in_buffer || !ctx->out_buffer || !ctx->sb_buffer) {
+    if (legacy_input) ctx->in_buffer = telnetty_buffer_create(TELNETTY_INITIAL_BUFFER_SIZE);
+    ctx->out_buffer = telnetty_buffer_create(initial_output);
+    ctx->sb_buffer = telnetty_buffer_create(initial_sb);
+
+    if ((legacy_input && !ctx->in_buffer) || !ctx->out_buffer || !ctx->sb_buffer) {
         telnetty_destroy(ctx);
         return NULL;
     }
     
     /* Initialize configuration */
     ctx->config.max_buffer_size = TELNETTY_MAX_BUFFER_SIZE;
-    ctx->config.initial_buffer_size = TELNETTY_INITIAL_BUFFER_SIZE;
+    ctx->config.initial_buffer_size = initial_output;
     ctx->config.timeout_ms = 0; /* No timeout by default */
     
     TELNETTY_DEBUG("Created new TELNET context: %p", (void*)ctx);
     
     return ctx;
+}
+
+static TELNETTY_UNUSED telnetty_context_t* telnetty_create(
+    telnetty_event_callback_t event_cb, void* user_data) {
+    return telnetty__create(event_cb, user_data, TELNETTY_INITIAL_BUFFER_SIZE,
+                            TELNETTY_SMALL_BUFFER_SIZE, true);
+}
+
+static TELNETTY_UNUSED telnetty_context_t* telnetty_create_compact(
+    telnetty_event_callback_t event_cb, void* user_data, size_t initial_output, size_t initial_sb) {
+    return telnetty__create(event_cb, user_data,
+                            initial_output ? initial_output : TELNETTY_SMALL_BUFFER_SIZE,
+                            initial_sb ? initial_sb : TELNETTY_SMALL_BUFFER_SIZE, false);
 }
 
 /* Deliver a run of in-band bytes. The MCP hook, if installed, sees the
@@ -1332,6 +1368,8 @@ static TELNETTY_UNUSED void telnetty_destroy(telnetty_context_t* ctx) {
 
 /* Forward declaration for helper function */
 static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_t byte);
+static TELNETTY_UNUSED void telnetty__discard_sb(telnetty_context_t* ctx,
+                                                telnetty_error_t err, const char* msg);
 
 /* Refill token buckets based on elapsed ms since last refill. Caps at one
  * full second's worth so an idle connection can't stockpile burst credit. */
@@ -1382,7 +1420,8 @@ static TELNETTY_UNUSED int telnetty_process(
     const uint8_t* TELNETTY_RESTRICT data,
     size_t length
 ) {
-    if (!ctx || !data || length == 0) return 0;
+    if (!ctx || !data || !length) return 0; /* legacy null/empty no-op */
+    if (length > (size_t)INT_MAX) return -1;
     if (ctx->in_hook && ctx->in_hook_depth == 0)
         return telnetty__run_in_hook(ctx, data, length);
     return telnetty__parse(ctx, data, length);
@@ -1454,6 +1493,14 @@ static TELNETTY_UNUSED int telnetty__parse(
             continue;
         }
 
+        if (ctx->state == TELNETTY_STATE_SUBNEG_DISCARD && data[i] != TELNETTY_IAC) {
+            const uint8_t* iac = (const uint8_t*)memchr(data + i, TELNETTY_IAC, length - i);
+            size_t run = iac ? (size_t)(iac - (data + i)) : length - i;
+            i += run;
+            processed += (int)run;
+            continue;
+        }
+
         /* SB payload fast path: once the option byte is consumed, drain a
          * run of non-IAC bytes with a single buffer_append. This dodges the
          * per-byte callback + capacity-check cost that dominated MSSP /
@@ -1471,21 +1518,15 @@ static TELNETTY_UNUSED int telnetty__parse(
 
             if (take > 0) {
                 if (telnetty_buffer_append(ctx->sb_buffer, p, take) < 0) {
-                    telnetty_report_error(ctx, TELNETTY_ERR_ALLOC,
-                                          "SB buffer append failed");
+                    telnetty__discard_sb(ctx, TELNETTY_ERR_ALLOC, "SB buffer append failed");
                     return -1;
                 }
                 ctx->sb_length += take;
             }
 
             if (take < run) {
-                telnetty_report_error(ctx, TELNETTY_ERR_SB_OVERFLOW,
-                                      "SB payload exceeds TELNETTY_MAX_SB_LENGTH");
-                telnetty_buffer_reset(ctx->sb_buffer);
-                ctx->sb_length = 0;
-                ctx->current_option = 0;
-                ctx->sb_got_option = 0;
-                ctx->state = TELNETTY_STATE_DATA;
+                telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW,
+                                     "SB payload exceeds TELNETTY_MAX_SB_LENGTH");
             }
 
             processed += (int)run;
@@ -1502,6 +1543,17 @@ static TELNETTY_UNUSED int telnetty__parse(
     if (ctx->in_hook_depth == 0)
         ctx->stats.bytes_received += (uint64_t)processed;
     return processed;
+}
+
+/* Reject a complete frame, never expose its tail as application data. */
+static TELNETTY_UNUSED void telnetty__discard_sb(telnetty_context_t* ctx,
+                                                telnetty_error_t err, const char* msg) {
+    telnetty_buffer_reset(ctx->sb_buffer);
+    ctx->sb_length = 0;
+    ctx->current_option = 0;
+    ctx->sb_got_option = 0;
+    ctx->state = TELNETTY_STATE_SUBNEG_DISCARD;
+    telnetty_report_error(ctx, err, msg);
 }
 
 /* Helper function to process a single byte */
@@ -1588,11 +1640,11 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             switch (opt->him) {
             case TELNETTY_Q_NO:
                 if (opt->support_him) {
+                    if (telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option) < 0) return -1;
                     opt->him = TELNETTY_Q_YES;
-                    telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option);
                     fire = 1; ev = TELNETTY_EVENT_WILL;
                 } else {
-                    telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option);
+                    if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
                 }
                 break;
             case TELNETTY_Q_YES:
@@ -1611,8 +1663,8 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                 fire = 1; ev = TELNETTY_EVENT_WILL;
                 break;
             case TELNETTY_Q_WANTYES_OP:
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
                 opt->him = TELNETTY_Q_WANTNO;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option);
                 fire = 1; ev = TELNETTY_EVENT_WILL;
                 break;
             }
@@ -1621,8 +1673,8 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
         case TELNETTY_WONT:
             switch (opt->him) {
             case TELNETTY_Q_YES:
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
                 opt->him = TELNETTY_Q_NO;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option);
                 fire = 1; ev = TELNETTY_EVENT_WONT;
                 break;
             case TELNETTY_Q_NO:
@@ -1637,12 +1689,13 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                  * fire an EVENT_DO / call the option handler with hcmd=DO,
                  * because the option is *not* yet enabled. The eventual real
                  * WILL from the peer will drive the settled event. */
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option) < 0) return -1;
                 opt->him = TELNETTY_Q_WANTYES;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option);
                 break;
             case TELNETTY_Q_WANTYES:
             case TELNETTY_Q_WANTYES_OP:
                 opt->him = TELNETTY_Q_NO;
+                fire = 1; ev = TELNETTY_EVENT_WONT;
                 break;
             }
             break;
@@ -1651,11 +1704,11 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             switch (opt->us) {
             case TELNETTY_Q_NO:
                 if (opt->support_us) {
+                    if (telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option) < 0) return -1;
                     opt->us = TELNETTY_Q_YES;
-                    telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option);
                     fire = 1; ev = TELNETTY_EVENT_DO;
                 } else {
-                    telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option);
+                    if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
                 }
                 break;
             case TELNETTY_Q_YES:
@@ -1673,8 +1726,8 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                 fire = 1; ev = TELNETTY_EVENT_DO;
                 break;
             case TELNETTY_Q_WANTYES_OP:
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
                 opt->us = TELNETTY_Q_WANTNO;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option);
                 fire = 1; ev = TELNETTY_EVENT_DO;
                 break;
             }
@@ -1683,26 +1736,27 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
         case TELNETTY_DONT:
             switch (opt->us) {
             case TELNETTY_Q_YES:
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
                 opt->us = TELNETTY_Q_NO;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option);
                 fire = 1; ev = TELNETTY_EVENT_DONT;
                 break;
             case TELNETTY_Q_NO:
                 break;
             case TELNETTY_Q_WANTNO:
                 opt->us = TELNETTY_Q_NO;
-                fire = 1; ev = TELNETTY_EVENT_WONT; hcmd = TELNETTY_WONT;
+                fire = 1; ev = TELNETTY_EVENT_DONT; hcmd = TELNETTY_DONT;
                 break;
             case TELNETTY_Q_WANTNO_OP:
                 /* Symmetric to the peer-side WANTNO_OP branch above: we
                  * requested OFF then flipped to want ON. Re-issue WILL but
                  * don't fire the user-facing settled event yet. */
+                if (telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option) < 0) return -1;
                 opt->us = TELNETTY_Q_WANTYES;
-                telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option);
                 break;
             case TELNETTY_Q_WANTYES:
             case TELNETTY_Q_WANTYES_OP:
                 opt->us = TELNETTY_Q_NO;
+                fire = 1; ev = TELNETTY_EVENT_DONT;
                 break;
             }
             break;
@@ -1740,26 +1794,31 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             /* First SB byte = option; store separately, not in payload. */
             ctx->current_option = byte;
             ctx->sb_got_option = 1;
-        } else if (ctx->sb_length < TELNETTY_MAX_SB_LENGTH) {
-            if (telnetty_buffer_append(ctx->sb_buffer, &byte, 1) == 1) {
-                ctx->sb_length++;
-            }
+        } else if (ctx->sb_length >= TELNETTY_MAX_SB_LENGTH) {
+            telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW, "SB payload exceeds cap");
+        } else if (telnetty_buffer_append(ctx->sb_buffer, &byte, 1) != 1) {
+            telnetty__discard_sb(ctx, TELNETTY_ERR_ALLOC, "SB buffer append failed");
+            return -1;
         } else {
-            /* Payload exceeds cap — abandon the frame and surface an error
-             * so the caller can drop the peer (RFC 855 leaves the recovery
-             * policy to the implementation). */
-            telnetty_report_error(ctx, TELNETTY_ERR_SB_OVERFLOW,
-                                  "SB payload exceeds TELNETTY_MAX_SB_LENGTH");
-            telnetty_buffer_reset(ctx->sb_buffer);
-            ctx->sb_length = 0;
-            ctx->current_option = 0;
-            ctx->sb_got_option = 0;
-            ctx->state = TELNETTY_STATE_DATA;
+            ctx->sb_length++;
         }
         return 1;
     }
 
+    if (ctx->state == TELNETTY_STATE_SUBNEG_DISCARD) {
+        if (byte == TELNETTY_IAC) ctx->state = TELNETTY_STATE_SUBNEG_DISCARD_IAC;
+        return 1;
+    }
+    if (ctx->state == TELNETTY_STATE_SUBNEG_DISCARD_IAC) {
+        ctx->state = byte == TELNETTY_SE ? TELNETTY_STATE_DATA : TELNETTY_STATE_SUBNEG_DISCARD;
+        return 1;
+    }
     if (ctx->state == TELNETTY_STATE_SUBNEG_IAC) {
+        if (byte == TELNETTY_SE && !ctx->sb_got_option) {
+            ctx->state = TELNETTY_STATE_DATA;
+            telnetty_report_error(ctx, TELNETTY_ERR_PROTOCOL, "SB missing option");
+            return 1;
+        }
         if (byte == TELNETTY_SE) {
             /* End of subnegotiation */
             uint8_t option = ctx->current_option;
@@ -1782,6 +1841,10 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                                 opt->user_data);
             }
 
+            /* Post-handler observation; getters now reflect the option handler.
+             * Like SB, payload is borrowed until callback returns. */
+            telnetty_fire_event(ctx, TELNETTY_EVENT_SE, &event);
+
             /* Reset subnegotiation buffer */
             telnetty_buffer_reset(ctx->sb_buffer);
             ctx->sb_length = 0;
@@ -1790,18 +1853,20 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             ctx->stats.subnegotiations++;
         } else if (byte == TELNETTY_IAC) {
             /* Escaped IAC inside SB — append one 0xFF byte. */
-            if (ctx->sb_length < TELNETTY_MAX_SB_LENGTH &&
-                telnetty_buffer_append(ctx->sb_buffer, &byte, 1) == 1) {
+            if (!ctx->sb_got_option) {
+                telnetty__discard_sb(ctx, TELNETTY_ERR_PROTOCOL, "SB missing option");
+            } else if (ctx->sb_length >= TELNETTY_MAX_SB_LENGTH) {
+                telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW, "SB payload exceeds cap");
+            } else if (telnetty_buffer_append(ctx->sb_buffer, &byte, 1) != 1) {
+                telnetty__discard_sb(ctx, TELNETTY_ERR_ALLOC, "SB buffer append failed");
+                return -1;
+            } else {
                 ctx->sb_length++;
+                ctx->state = TELNETTY_STATE_SUBNEG;
             }
-            ctx->state = TELNETTY_STATE_SUBNEG;
         } else {
-            /* IAC + non-SE: RFC 855 leaves this undefined. Treat as a
-             * protocol error rather than smuggling the stray bytes into
-             * the payload, then resume in the SUBNEG state. */
-            telnetty_report_error(ctx, TELNETTY_ERR_PROTOCOL,
-                                  "IAC followed by non-SE / non-IAC inside SB");
-            ctx->state = TELNETTY_STATE_SUBNEG;
+            telnetty__discard_sb(ctx, TELNETTY_ERR_PROTOCOL,
+                                 "IAC followed by non-SE / non-IAC inside SB");
         }
         return 1;
     }
@@ -1810,14 +1875,95 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
     return -1;
 }
 
+/* Plain output is transactional: account for every escaped IAC and all
+ * framing bytes before changing the queue. Caller data must not alias it. */
+static TELNETTY_UNUSED int telnetty__plain_frame(telnetty_context_t* ctx,
+    const uint8_t* data, size_t length, bool sb, uint8_t option) {
+    telnetty_buffer_t* b = ctx->out_buffer;
+    size_t overhead = sb ? 5u : 0u;
+    if (!b || ctx->out_failed || length > (size_t)INT_MAX ||
+        length > TELNETTY_MAX_BUFFER_SIZE || overhead > TELNETTY_MAX_BUFFER_SIZE - length ||
+        b->length > TELNETTY_MAX_BUFFER_SIZE - length - overhead) return -1;
+    size_t wire = length + overhead;
+    if (wire > (size_t)INT_MAX) return -1;
+    size_t budget = TELNETTY_MAX_BUFFER_SIZE - b->length;
+    /* Keep the common plain text path as one memchr and one append. */
+    const uint8_t* iac = length ? (const uint8_t*)memchr(data, TELNETTY_IAC, length) : NULL;
+    if (!sb && !iac) {
+        if (telnetty_out_write(ctx, data, length) != (int)length) return -1;
+        ctx->stats.bytes_sent += length;
+        return (int)length;
+    }
+    /* If the existing allocation and queue budget cover the worst case,
+     * encode once without a counting pass. Otherwise measure the exact
+     * reservation before writing a single byte. */
+    const uint8_t* first_iac = iac;
+    bool worst_fits = iac && b->length <= b->size &&
+        wire <= b->size - b->length && length <= b->size - b->length - wire &&
+        length <= budget - wire && length <= (size_t)INT_MAX - wire;
+    if (!worst_fits) {
+        while (iac) {
+            if (wire >= budget || wire == (size_t)INT_MAX) return -1;
+            ++wire;
+            size_t at = (size_t)(iac - data) + 1;
+            iac = at < length ? (const uint8_t*)memchr(data + at, TELNETTY_IAC, length - at) : NULL;
+        }
+        size_t need = b->length + wire;
+        if (need > b->size) {
+            size_t cap = b->size ? b->size : TELNETTY_INITIAL_BUFFER_SIZE;
+            while (cap < need) {
+                if (cap > TELNETTY_MAX_BUFFER_SIZE / 2u) {
+                    cap = TELNETTY_MAX_BUFFER_SIZE;
+                    break;
+                }
+                cap *= 2u;
+            }
+            if (cap < need || telnetty_buffer_reserve(b, cap) < 0) return -1;
+        }
+    }
+    uint8_t* dst = b->data + b->length;
+    if (sb) {
+        *dst++ = TELNETTY_IAC;
+        *dst++ = TELNETTY_SB;
+        *dst++ = option;
+    }
+    size_t at = 0;
+    while (at < length) {
+        const uint8_t* next = at == 0 ? first_iac :
+            (const uint8_t*)memchr(data + at, TELNETTY_IAC, length - at);
+        size_t run = next ? (size_t)(next - (data + at)) : length - at;
+        if (run) {
+            memcpy(dst, data + at, run);
+            dst += run;
+            at += run;
+        }
+        if (next) {
+            *dst++ = TELNETTY_IAC;
+            *dst++ = TELNETTY_IAC;
+            ++at;
+        }
+    }
+    if (sb) {
+        *dst++ = TELNETTY_IAC;
+        *dst++ = TELNETTY_SE;
+    }
+    wire = (size_t)(dst - (b->data + b->length));
+    b->length += wire;
+    telnetty__out_sync(ctx);
+    ctx->stats.bytes_sent += wire;
+    return (int)wire;
+}
+
 static TELNETTY_UNUSED int telnetty_send(
     telnetty_context_t* ctx,
     const uint8_t* TELNETTY_RESTRICT data,
     size_t length
 ) {
-    if (!ctx || !data || length == 0) return 0;
+    if (!ctx || (!data && length) || length > (size_t)INT_MAX / 2u || ctx->out_failed) return -1;
+    if (!length) return 0;
+    if (!ctx->out_hook) return telnetty__plain_frame(ctx, data, length, false, 0);
 
-    /* Escape any IAC bytes in the data */
+    /* Filtered output: a failed filter cannot be retried in the same stream. */
     const uint8_t* ptr = data;
     size_t remaining = length;
     int sent = 0;
@@ -1883,7 +2029,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
 
     /* PROXY mode: pass-through */
     if (ctx->config.flags & TELNETTY_FLAG_PROXY) {
-        telnetty_send_negotiate_raw(ctx, command, option);
+        if (telnetty_send_negotiate_raw(ctx, command, option) < 0) return -1;
         return 0;
     }
 
@@ -1896,8 +2042,8 @@ static TELNETTY_UNUSED int telnetty_send_option(
         opt->support_us = 1;
         switch (opt->us) {
         case TELNETTY_Q_NO:
+            if (telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option) < 0) return -1;
             opt->us = TELNETTY_Q_WANTYES;
-            telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option);
             break;
         case TELNETTY_Q_YES:
             /* already enabled */
@@ -1918,8 +2064,8 @@ static TELNETTY_UNUSED int telnetty_send_option(
     case TELNETTY_WONT:
         switch (opt->us) {
         case TELNETTY_Q_YES:
+            if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
             opt->us = TELNETTY_Q_WANTNO;
-            telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option);
             break;
         case TELNETTY_Q_NO:
             break;
@@ -1940,8 +2086,8 @@ static TELNETTY_UNUSED int telnetty_send_option(
         opt->support_him = 1;
         switch (opt->him) {
         case TELNETTY_Q_NO:
+            if (telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option) < 0) return -1;
             opt->him = TELNETTY_Q_WANTYES;
-            telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option);
             break;
         case TELNETTY_Q_YES:
             break;
@@ -1961,8 +2107,8 @@ static TELNETTY_UNUSED int telnetty_send_option(
     case TELNETTY_DONT:
         switch (opt->him) {
         case TELNETTY_Q_YES:
+            if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
             opt->him = TELNETTY_Q_WANTNO;
-            telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option);
             break;
         case TELNETTY_Q_NO:
             break;
@@ -1980,7 +2126,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         break;
 
     default:
-        telnetty_send_negotiate_raw(ctx, command, option);
+        if (telnetty_send_negotiate_raw(ctx, command, option) < 0) return -1;
         break;
     }
 
@@ -2008,8 +2154,10 @@ static TELNETTY_UNUSED int telnetty_send_subnegotiation(
     const uint8_t* data,
     size_t length
 ) {
-    if (!ctx) return -1;
-    
+    if (!ctx || (!data && length) || length > TELNETTY_MAX_SB_LENGTH || ctx->out_failed) return -1;
+    if (!ctx->out_hook)
+        return telnetty__plain_frame(ctx, data, length, true, option) < 0 ? -1 : 0;
+
     /* Start subnegotiation */
     uint8_t start[3] = { TELNETTY_IAC, TELNETTY_SB, option };
     if (telnetty_out_write(ctx, start, 3) < 0) {

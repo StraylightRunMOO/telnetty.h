@@ -459,7 +459,12 @@ typedef struct {
     bool negotiation_complete;          /**< Three-cycle exchange has finished */
     uint32_t cycle;                     /**< Next cycle to send/expect (0..3) */
     uint64_t local_flags;               /**< Flags we advertise as a client */
-    char* terminal_type;                /**< Terminal type we advertise (cycle 2) */
+    char* terminal_type;                /**< Terminal type (cycle 2) */
+    bool server;                        /**< Request peer capabilities */
+    bool flags_known;                   /**< Explicit MTTS mask, including zero */
+    bool query_outstanding;             /**< One server SEND awaiting IS */
+    bool refused;                       /**< Peer explicitly refused TTYPE */
+    uint8_t queries_sent;               /**< At most three SENDs per exchange */
 } telnetty_mtts_data_t;
 
 #ifdef TELNETTY_MUD_IMPLEMENTATION
@@ -485,6 +490,24 @@ static TELNETTY_UNUSED void telnetty_mtts_handler(
  * @return 0 on success, -1 on failure
  */
 static TELNETTY_UNUSED int telnetty_enable_mtts(telnetty_context_t* ctx);
+
+/* Roles are exclusive with plain TTYPE. Enable before processing bytes:
+ * server queues DO, client queues WILL. Legacy enable_mtts chooses server
+ * only when TELNETTY_FLAG_SERVER is set. */
+static TELNETTY_UNUSED int telnetty_enable_mtts_server(telnetty_context_t* ctx);
+static TELNETTY_UNUSED int telnetty_enable_mtts_client(telnetty_context_t* ctx);
+
+/* Borrowed strings survive until next observation or destroy. Complete
+ * means bounded exchange ended (legacy, MTTS, or refusal). flags_known
+ * distinguishes explicit zero from no report. Owner-thread only. */
+static TELNETTY_UNUSED bool telnetty_mtts_flags_known(telnetty_context_t* ctx);
+static TELNETTY_UNUSED bool telnetty_mtts_complete(telnetty_context_t* ctx);
+static TELNETTY_UNUSED const char* telnetty_mtts_get_terminal_type(telnetty_context_t* ctx);
+
+/* Copies printable ASCII names (max 127 bytes) before first SEND.
+ * Returns -1 without replacing configuration on error. */
+static TELNETTY_UNUSED int telnetty_mtts_set_client_profile(telnetty_context_t* ctx,
+    const char* client_name, const char* terminal_type, uint64_t flags);
 
 /**
  * Get MTTS flags
@@ -1736,188 +1759,239 @@ static TELNETTY_UNUSED void telnetty_mtts_data_free(void* p) {
     telnetty_mtts_data_destroy((telnetty_mtts_data_t*)p);
 }
 
+static TELNETTY_UNUSED void telnetty_mtts_sb_handler(
+    telnetty_context_t*, uint8_t, const uint8_t*, size_t, void*);
+
 static TELNETTY_UNUSED telnetty_mtts_data_t* telnetty_mtts_of(telnetty_context_t* ctx) {
     if (!ctx) return NULL;
     telnetty_option_t* opt = ctx->options[TELNETTY_TELOPT_TTYPE];
-    return (opt && opt->user_data) ? (telnetty_mtts_data_t*)opt->user_data : NULL;
+    return (opt && opt->sb_handler == telnetty_mtts_sb_handler)
+        ? (telnetty_mtts_data_t*)opt->user_data : NULL;
 }
 
-/* MTTS TTYPE subnegotiation codes. Same as RFC 1091. */
 #define TELNETTY_TTYPE_IS   0
 #define TELNETTY_TTYPE_SEND 1
+#define TELNETTY_MTTS_NAME_MAX 127u
 
-/* Send one cycle of the three-cycle TTYPE IS response as a client. */
-static TELNETTY_UNUSED void telnetty_mtts_send_cycle(telnetty_context_t* ctx, telnetty_mtts_data_t* d) {
-    uint8_t buf[128];
-    size_t off = 0;
-    buf[off++] = TELNETTY_TTYPE_IS;
-
-    const char* s;
+static TELNETTY_UNUSED bool telnetty__mtts_name_valid(const uint8_t* p, size_t n) {
+    if (!p || !n || n > TELNETTY_MTTS_NAME_MAX) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] < 32u || p[i] > 126u) return false;
+    return true;
+}
+static TELNETTY_UNUSED char* telnetty__mtts_copy(const uint8_t* p, size_t n) {
+    char* copy = (char*)TELNETTY_MUD_MALLOC(n + 1u);
+    if (!copy) return NULL;
+    memcpy(copy, p, n);
+    copy[n] = '\0';
+    return copy;
+}
+/* No partial parses, trailing junk, or unsigned wrap. */
+static TELNETTY_UNUSED bool telnetty__mtts_flags(const uint8_t* p, size_t n, uint64_t* out) {
+    if (n <= 5 || memcmp(p, "MTTS ", 5) != 0) return false;
+    uint64_t f = 0;
+    for (size_t i = 5; i < n; ++i) {
+        if (p[i] < '0' || p[i] > '9') return false;
+        uint64_t digit = (uint64_t)(p[i] - '0');
+        if (f > (UINT64_MAX - digit) / 10u) return false;
+        f = f * 10u + digit;
+    }
+    *out = f;
+    return true;
+}
+static TELNETTY_UNUSED int telnetty_mtts_send_cycle(telnetty_context_t* ctx, telnetty_mtts_data_t* d) {
+    uint8_t buf[TELNETTY_MTTS_NAME_MAX + 1u];
+    buf[0] = TELNETTY_TTYPE_IS;
+    const char* name;
     char flags_buf[32];
-    if (d->cycle == 0) {
-        s = d->client_name ? d->client_name : "TELNETTY";
-    } else if (d->cycle == 1) {
-        s = d->terminal_type ? d->terminal_type : "XTERM-256COLOR";
-    } else {
-        /* MTTS bitflags — the standard prefixes them with "MTTS ". */
-        int n = snprintf(flags_buf, sizeof(flags_buf), "MTTS %llu",
-                         (unsigned long long)d->local_flags);
-        if (n < 0 || (size_t)n >= sizeof(flags_buf)) { flags_buf[0] = '\0'; }
-        s = flags_buf;
+    if (d->cycle == 0) name = d->client_name ? d->client_name : "TELNETTY";
+    else if (d->cycle == 1) name = d->terminal_type ? d->terminal_type : "XTERM-256COLOR";
+    else {
+        int n = snprintf(flags_buf, sizeof(flags_buf), "MTTS %llu", (unsigned long long)d->local_flags);
+        if (n < 0 || (size_t)n >= sizeof(flags_buf)) return -1;
+        name = flags_buf;
     }
-
-    size_t slen = strlen(s);
-    if (off + slen > sizeof(buf)) slen = sizeof(buf) - off;
-    memcpy(buf + off, s, slen);
-    off += slen;
-    telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_TTYPE, buf, off);
+    size_t n = strlen(name);
+    if (!telnetty__mtts_name_valid((const uint8_t*)name, n)) return -1;
+    memcpy(buf + 1, name, n);
+    return telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_TTYPE, buf, n + 1);
 }
-
-/* SB handler: peer (server) sent IAC SB TTYPE ... IAC SE. When the payload
- * is `SEND`, respond with the next cycle. When it's `IS <name>`, capture
- * the name into `client_name` for later inspection. */
+static TELNETTY_UNUSED void telnetty__mtts_query(telnetty_context_t* ctx, telnetty_mtts_data_t* d) {
+    if (d->negotiation_complete || d->query_outstanding || d->queries_sent >= 3u) return;
+    const uint8_t send = TELNETTY_TTYPE_SEND;
+    if (telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_TTYPE, &send, 1) == 0) {
+        ++d->queries_sent;
+        d->query_outstanding = true;
+    } else telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MTTS SEND could not be queued");
+}
 static TELNETTY_UNUSED void telnetty_mtts_sb_handler(
-    telnetty_context_t* ctx,
-    uint8_t option,
-    const uint8_t* data,
-    size_t length,
-    void* user_data
+    telnetty_context_t* ctx, uint8_t option, const uint8_t* data,
+    size_t length, void* user_data
 ) {
-    if (option != TELNETTY_TELOPT_TTYPE || length < 1) return;
     telnetty_mtts_data_t* d = (telnetty_mtts_data_t*)user_data;
-    if (!d) return;
-
-    if (data[0] == TELNETTY_TTYPE_SEND) {
-        /* Client-side: respond to server's SEND with the next cycle. */
-        telnetty_mtts_send_cycle(ctx, d);
-        if (d->cycle < 2) {
-            d->cycle++;
-        } else {
-            d->negotiation_complete = true;
+    if (!d || option != TELNETTY_TELOPT_TTYPE || !length) return;
+    if (!d->server) {
+        if (length != 1 || data[0] != TELNETTY_TTYPE_SEND ||
+            telnetty_get_option_state(ctx, option, true) != TELNETTY_Q_YES) return;
+        if (telnetty_mtts_send_cycle(ctx, d) == 0) {
+            if (d->cycle < 2) ++d->cycle;
+            else d->negotiation_complete = true;
+        } else telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MTTS IS could not be queued");
+        return;
+    }
+    if (data[0] != TELNETTY_TTYPE_IS || !d->query_outstanding ||
+        d->negotiation_complete || telnetty_get_option_state(ctx, option, false) != TELNETTY_Q_YES)
+        return;
+    const uint8_t* p = data + 1;
+    size_t n = length - 1;
+    if (!telnetty__mtts_name_valid(p, n)) {
+        telnetty_report_error(ctx, TELNETTY_ERR_PROTOCOL, "invalid MTTS terminal name");
+        return;
+    }
+    if (n >= 5 && memcmp(p, "MTTS ", 5) == 0) {
+        uint64_t flags;
+        if (!telnetty__mtts_flags(p, n, &flags)) {
+            telnetty_report_error(ctx, TELNETTY_ERR_PROTOCOL, "invalid MTTS flags");
+            return;
         }
-    } else if (data[0] == TELNETTY_TTYPE_IS && length > 1) {
-        /* Server-side: capture the peer's cycle payload. Cycle 0 -> name,
-         * cycle 2 -> "MTTS <flags>" — parse the trailing digits into flags. */
-        size_t n = length - 1;
-        char* copy = (char*)TELNETTY_MUD_MALLOC(n + 1);
-        if (!copy) return;
-        memcpy(copy, data + 1, n);
-        copy[n] = '\0';
-
-        if (d->cycle == 0) {
-            if (d->client_name) TELNETTY_MUD_FREE(d->client_name);
-            d->client_name = copy;
-        } else if (d->cycle == 2) {
-            if (n > 5 && memcmp(copy, "MTTS ", 5) == 0) {
-                unsigned long long f = 0;
-                for (const char* p = copy + 5; *p; p++) {
-                    if (*p < '0' || *p > '9') break;
-                    f = f * 10 + (unsigned)(*p - '0');
-                }
-                d->flags = f;
+        d->flags = flags;
+        d->flags_known = true;
+        d->query_outstanding = false;
+        d->negotiation_complete = true;
+        return;
+    }
+    char* copy = telnetty__mtts_copy(p, n);
+    if (!copy) {
+        telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MTTS name allocation failed");
+        return;
+    }
+    char** dst = d->cycle == 0 ? &d->client_name : &d->terminal_type;
+    TELNETTY_MUD_FREE(*dst);
+    *dst = copy;
+    ++d->cycle;
+    d->query_outstanding = false;
+    if (d->queries_sent >= 3u) d->negotiation_complete = true;
+    else telnetty__mtts_query(ctx, d);
+}
+static TELNETTY_UNUSED void telnetty_mtts_handler(
+    telnetty_context_t* ctx, uint8_t option, uint8_t command, void* user_data
+) {
+    telnetty_mtts_data_t* d = (telnetty_mtts_data_t*)user_data;
+    if (!d || option != TELNETTY_TELOPT_TTYPE) return;
+    if (d->server) {
+        if (command == TELNETTY_WONT) {
+            d->refused = true;
+            d->negotiation_complete = true;
+            d->query_outstanding = false;
+            d->flags_known = false;
+            d->flags = 0;
+        } else if (command == TELNETTY_WILL &&
+                   telnetty_get_option_state(ctx, option, false) == TELNETTY_Q_YES) {
+            if (d->refused) {
+                d->refused = false;
+                d->negotiation_complete = false;
+                d->queries_sent = 0;
+                d->cycle = 0;
+                TELNETTY_MUD_FREE(d->client_name); d->client_name = NULL;
+                TELNETTY_MUD_FREE(d->terminal_type); d->terminal_type = NULL;
             }
-            TELNETTY_MUD_FREE(copy);
-            d->negotiation_complete = true;
-        } else {
-            /* Cycle 1 payload (terminal_type) — retained for inspection. */
-            if (d->terminal_type) TELNETTY_MUD_FREE(d->terminal_type);
-            d->terminal_type = copy;
+            telnetty__mtts_query(ctx, d);
         }
-
-        if (d->cycle < 2) d->cycle++;
+    } else if (command == TELNETTY_DONT) {
+        d->cycle = 0;
+        d->negotiation_complete = false;
     }
 }
-
-/* Option handler: called when TTYPE negotiation settles. As a client we
- * accept DO by leaving state in place; server pushes SEND via subneg. */
-static TELNETTY_UNUSED void telnetty_mtts_handler(
-    telnetty_context_t* ctx,
-    uint8_t option,
-    uint8_t command,
-    void* user_data
-) {
-    (void)ctx; (void)command;
-    if (option != TELNETTY_TELOPT_TTYPE) return;
-    telnetty_mtts_data_t* d = (telnetty_mtts_data_t*)user_data;
-    if (!d) return;
-    /* Nothing to do here: SB handler drives the state machine. */
-}
-
-static TELNETTY_UNUSED int telnetty_enable_mtts(telnetty_context_t* ctx) {
+static TELNETTY_UNUSED int telnetty__enable_mtts_role(telnetty_context_t* ctx, bool server) {
     if (!ctx) return -1;
-    telnetty_mtts_data_t* mtts_data = telnetty_mtts_data_create();
-    if (!mtts_data) return -1;
-
-    /* Default advertisement: ANSI + 256 color + UTF-8. Callers can override
-     * via the returned pointer through get_client_info + direct edit, or by
-     * calling telnetty_mtts_send_response with a specific flag set. */
-    mtts_data->local_flags = TELNETTY_MTTS_FLAG_ANSI
-                           | TELNETTY_MTTS_FLAG_UTF8
-                           | TELNETTY_MTTS_FLAG_256COLORS;
-
-    telnetty_set_option_support(ctx, TELNETTY_TELOPT_TTYPE, 1, 1);
-    telnetty_register_option(ctx, TELNETTY_TELOPT_TTYPE, telnetty_mtts_handler, NULL);
-    telnetty_register_sb_handler(ctx, TELNETTY_TELOPT_TTYPE, telnetty_mtts_sb_handler, NULL);
-    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_TTYPE, mtts_data, telnetty_mtts_data_free);
-
-    return telnetty_send_option(ctx, TELNETTY_WILL, TELNETTY_TELOPT_TTYPE);
+    telnetty_option_t* opt = telnetty_ensure_option(ctx, TELNETTY_TELOPT_TTYPE);
+    if (!opt) return -1;
+    telnetty_mtts_data_t* existing = telnetty_mtts_of(ctx);
+    uint8_t cmd = server ? TELNETTY_DO : TELNETTY_WILL;
+    if (existing) return existing->server == server
+        ? telnetty_send_option(ctx, cmd, TELNETTY_TELOPT_TTYPE) : -1;
+    if (opt->handler || opt->sb_handler || opt->user_data) return -1;
+    telnetty_mtts_data_t* d = telnetty_mtts_data_create();
+    if (!d) return -1;
+    d->server = server;
+    d->local_flags = TELNETTY_MTTS_FLAG_ANSI | TELNETTY_MTTS_FLAG_UTF8 | TELNETTY_MTTS_FLAG_256COLORS;
+    if (telnetty_send_option(ctx, cmd, TELNETTY_TELOPT_TTYPE) < 0) {
+        telnetty_mtts_data_destroy(d);
+        return -1;
+    }
+    opt->support_us = !server;
+    opt->support_him = server;
+    opt->handler = telnetty_mtts_handler;
+    opt->sb_handler = telnetty_mtts_sb_handler;
+    telnetty_option_set_user_data(ctx, TELNETTY_TELOPT_TTYPE, d, telnetty_mtts_data_free);
+    return 0;
 }
-
+static TELNETTY_UNUSED int telnetty_enable_mtts_server(telnetty_context_t* ctx) {
+    return telnetty__enable_mtts_role(ctx, true);
+}
+static TELNETTY_UNUSED int telnetty_enable_mtts_client(telnetty_context_t* ctx) {
+    return telnetty__enable_mtts_role(ctx, false);
+}
+static TELNETTY_UNUSED int telnetty_enable_mtts(telnetty_context_t* ctx) {
+    return telnetty__enable_mtts_role(ctx, ctx && (ctx->config.flags & TELNETTY_FLAG_SERVER));
+}
 static TELNETTY_UNUSED uint64_t telnetty_mtts_get_flags(telnetty_context_t* ctx) {
     telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
-    return d ? d->flags : 0;
+    return d && d->flags_known ? d->flags : 0;
 }
-
-static TELNETTY_UNUSED bool telnetty_mtts_has_flag(
-    telnetty_context_t* ctx,
-    telnetty_mtts_flag_t flag
-) {
-    uint64_t flags = telnetty_mtts_get_flags(ctx);
-    return (flags & (uint64_t)flag) != 0;
+static TELNETTY_UNUSED bool telnetty_mtts_flags_known(telnetty_context_t* ctx) {
+    telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
+    return d && d->server && d->flags_known;
 }
-
-static TELNETTY_UNUSED int telnetty_mtts_get_client_info(
-    telnetty_context_t* ctx,
-    const char** name,
-    const char** version
-) {
+static TELNETTY_UNUSED bool telnetty_mtts_complete(telnetty_context_t* ctx) {
+    telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
+    return d && d->negotiation_complete;
+}
+static TELNETTY_UNUSED const char* telnetty_mtts_get_terminal_type(telnetty_context_t* ctx) {
+    telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
+    return d ? (d->terminal_type ? d->terminal_type : d->client_name) : NULL;
+}
+static TELNETTY_UNUSED bool telnetty_mtts_has_flag(telnetty_context_t* ctx, telnetty_mtts_flag_t flag) {
+    return (telnetty_mtts_get_flags(ctx) & (uint64_t)flag) != 0;
+}
+static TELNETTY_UNUSED int telnetty_mtts_get_client_info(telnetty_context_t* ctx,
+    const char** name, const char** version) {
     telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
     if (!d) return -1;
-    if (name)    *name    = d->client_name;
+    if (name) *name = d->client_name;
     if (version) *version = d->client_version;
     return 0;
 }
-
-/* Configure the client-side MTTS response before negotiation, or override
- * after enable_mtts. Ownership: strings are duplicated so the caller may
- * free their originals immediately. */
-static TELNETTY_UNUSED int telnetty_mtts_send_response(
-    telnetty_context_t* ctx,
-    uint64_t flags,
-    const char* client_name,
-    const char* client_version
-) {
+/* Allocate before replacing existing configuration. NULL means unchanged. */
+static TELNETTY_UNUSED int telnetty__mtts_configure(telnetty_context_t* ctx, uint64_t flags,
+    const char* name, const char* term, const char* version) {
     telnetty_mtts_data_t* d = telnetty_mtts_of(ctx);
-    if (!d) return -1;
-
+    if (!d || d->server || d->cycle || d->negotiation_complete) return -1;
+    const char* src[3] = { name, term, version };
+    char** dst[3] = { &d->client_name, &d->terminal_type, &d->client_version };
+    char* copy[3] = {NULL, NULL, NULL};
+    for (size_t i = 0; i < 3; ++i) {
+        if (!src[i]) continue;
+        size_t n = strlen(src[i]);
+        if (!telnetty__mtts_name_valid((const uint8_t*)src[i], n) ||
+            !(copy[i] = telnetty__mtts_copy((const uint8_t*)src[i], n))) {
+            for (size_t j = 0; j < 3; ++j) TELNETTY_MUD_FREE(copy[j]);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < 3; ++i) if (copy[i]) {
+        TELNETTY_MUD_FREE(*dst[i]); *dst[i] = copy[i];
+    }
     d->local_flags = flags;
-    if (client_name) {
-        char* dup = (char*)TELNETTY_MUD_MALLOC(strlen(client_name) + 1);
-        if (dup) {
-            memcpy(dup, client_name, strlen(client_name) + 1);
-            if (d->client_name) TELNETTY_MUD_FREE(d->client_name);
-            d->client_name = dup;
-        }
-    }
-    if (client_version) {
-        char* dup = (char*)TELNETTY_MUD_MALLOC(strlen(client_version) + 1);
-        if (dup) {
-            memcpy(dup, client_version, strlen(client_version) + 1);
-            if (d->client_version) TELNETTY_MUD_FREE(d->client_version);
-            d->client_version = dup;
-        }
-    }
     return 0;
+}
+static TELNETTY_UNUSED int telnetty_mtts_set_client_profile(telnetty_context_t* ctx,
+    const char* name, const char* term, uint64_t flags) {
+    return telnetty__mtts_configure(ctx, flags, name, term, NULL);
+}
+static TELNETTY_UNUSED int telnetty_mtts_send_response(telnetty_context_t* ctx, uint64_t flags,
+    const char* client_name, const char* client_version) {
+    return telnetty__mtts_configure(ctx, flags, client_name, NULL, client_version);
 }
 
 /* ============================================================================
