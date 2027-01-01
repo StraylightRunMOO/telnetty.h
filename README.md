@@ -288,6 +288,93 @@ open. Transactional filter admission and compression transition budgets
 are separate future work; do not assume this policy alone supplies
 lossless resumable MCCP under tight credit.
 
+### Writer progress deadline
+
+Opt-in drain mode can now enforce a transport-owned write-progress
+deadline using `telnetty_output_set_stall_timeout(ctx, ms)`. Zero disables
+it. Once there is pending wire output and a clock sample, the timer runs
+until the queue drains. Only positive acknowledgements via
+`telnetty_output_consume` renew the deadline; enqueues, acquire, repeated
+zero-byte writes and stale acknowledgements do not.
+
+Drive `telnetty_tick(ctx, now_ms)` from the same serialized owner with a
+monotonic millisecond clock, before processing I/O and at the next
+deadline. Zero is a valid first tick; backwards timestamps are ignored.
+Use `telnetty_output_stall_deadline(ctx, &deadline_ms)` to schedule a
+timer without polling; the timestamp is derived from the latest observed
+clock, not an internal timer. An acknowledgement must be processed before
+the deadline expires. On expiry the context marks output failed, issues
+one FAILED flow notification (if configured) and reports
+`TELNETTY_ERR_OUTPUT_STALL`. Do not send or acquire again; the transport
+must cancel/join its tasks and close the connection. Telnetty never
+closes a socket or destroys a context from its own timer.
+
+### Stream-aware receive admission and negotiation reply credit
+
+The optional receive policy uses the already-existing RFC 1143 Q-method
+option states to attribute extra receive credit to an outstanding
+request. Set it up **before input and before initiating negotiations**:
+
+```c
+telnetty_set_negotiation_timeout(ctx, 5000);
+telnetty_set_rate_limit(ctx, 64 * 1024, 100);
+if (telnetty_receive_credit_configure(ctx, 16) < 0) {
+    /* invalid configuration */
+}
+telnetty_tick(ctx, now_ms);
+```
+
+- Configure once. Limit 0 enables stream-aware admission but no extra
+  reply credits; 1..512 bounds simultaneously credited directions. A
+  nonzero cap requires a nonzero negotiation timeout. Defaults retain
+  the legacy whole-read policy when not configured.
+- Each successfully queued initiating command can mint one credit for
+  its option and direction (local WILL/WONT expects DO/DONT; remote
+  DO/DONT expects WILL/WONT). Repeated offers and queued opposite
+  intentions do not mint extra credit. A matching reply consumes the
+  associated credit exactly once and is exempt from the base byte/IAC
+  buckets. If it triggers a newly queued opposite request, that new
+  exchange may acquire credit. At the cap, other requests still go out
+  normally but their replies pay normal rates.
+- Ordinary data, other option directions, uncredited responses and
+  subnegotiations pay normal rates; the policy is not a blanket receive
+  budget increase. Two prefix bytes may be held pending classification
+  across reads. The existing per-option timeout conservatively covers
+  both WANT directions; settlement or timeout releases their credits.
+  Disabling negotiation timeouts revokes all remaining special credits.
+  The caller must drive the clock. Credits are allocated at enqueue, not
+  socket acknowledgement; Telnet has no transaction identifiers.
+- `telnetty_receive_reply_credit` returns the outstanding count;
+  `telnetty_receive_reply_used` returns the cumulative matched count.
+  The Q option struct holds two bits in its existing padding; there is
+  no additional per-option allocation or lookup table.
+- Stream-aware mode charges decoded TELNET bytes and IAC octets (including
+  escaped IAC pairs); it preserves the non-IAC run fast paths. Compressed
+  wire and decompression resource budgets belong to the transport.
+  A strict limit trip returns -1 and marks input failed; earlier parse
+  units may already have been dispatched. **Retire, never replay.**
+  Legacy behavior remains a return of 0 on a rejected batch. Do not
+  use the legacy drop-and-continue behavior to recover a byte stream.
+
+The base buckets now preserve fractional tokens across frequent
+monotonic ticks and safely saturate after a long idle interval. For the
+same byte/IAC caps, a reply reservation preserves base credit for other
+traffic; when ordinary limits already accommodate the burst, it does not
+make the remote peer reply faster.
+
+```sh
+cc -std=c99 -O3 -march=native -Wall -Wextra -Wpedantic -Werror \
+   -Iinclude benchmarks/bench_receive_credit.c -o bench_receive_credit
+./bench_receive_credit
+```
+
+The burst experiment holds time fixed and varies simultaneous requests and
+credit caps. The cost experiment measures 3.2 million Q-method
+request/reply exchanges per trial, with preallocated option slots,
+fixed output scratch, and generous identical base budgets. DATA timing
+uses 1 KiB runs with an observable callback checksum. Five trials; no
+real sockets or scheduler, and no claim of link throughput.
+
 ### Flow microbenchmark
 
 ```sh
@@ -467,7 +554,7 @@ telnetty_destroy(ctx);
 
 **One context, one thread.** Contexts are not thread-safe. Keep each `telnetty_context_t` on one thread and use a separate context for each connection. Do not call `telnetty_process()` and `telnetty_tick()` concurrently on the same context. 
 
-**Drive the clock.** `telnetty_set_negotiation_timeout()` and `telnetty_set_rate_limit()` only work if your event loop calls `telnetty_tick(ctx, now_ms)` with a monotonic clock. If nothing drives the clock, neither timeout nor rate limit will magically expire. Computers are stubborn that way.
+**Drive the clock.** Negotiation timeouts, progress deadlines and receive rate limits only work if your event loop calls `telnetty_tick(ctx, now_ms)` with a monotonic clock. If nothing drives the clock, neither timeout nor rate limit will magically expire. Computers are stubborn that way.
 
 **Treat peer content as input.** Framing is parsed and bounded, but protocol payloads still come from the network. Validate values in your callbacks. MXP reports markup; it does not decide which tags are safe to execute or render. GMCP gives your application JSON text, not a JSON parser.
 

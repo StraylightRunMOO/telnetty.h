@@ -96,7 +96,8 @@ typedef enum {
     TELNETTY_ERR_INVAL,
     TELNETTY_ERR_NOT_IMPLEMENTED,
     TELNETTY_ERR_CHARSET_UNSUPPORTED,
-    TELNETTY_ERR_COMPRESSION
+    TELNETTY_ERR_COMPRESSION,
+    TELNETTY_ERR_OUTPUT_STALL
 } telnetty_error_t;
 
 /* Log severity levels for telnetty_set_log_callback. TRACE is per-byte noisy;
@@ -423,6 +424,7 @@ struct telnetty_option {
     uint8_t support_us;                 /**< 1 = we may enable locally (accept DO) */
     uint8_t support_him;                /**< 1 = we may allow remote (accept WILL) */
     uint8_t sb_term;                    /**< Subnegotiation terminator */
+    uint8_t reply_credit;               /**< One reserved reply per direction */
     telnetty_buffer_t* sb_data;         /**< Subnegotiation buffer */
     telnetty_option_handler_t handler;  /**< Option command handler */
     telnetty_sb_handler_t sb_handler;   /**< Subnegotiation handler */
@@ -508,7 +510,8 @@ struct telnetty_context {
      * pushes an option into a WANT* state, we stamp opt->deadline_ms with
      * now_ms + this. telnetty_tick(ctx, now_ms) is the caller's clock. */
     uint32_t negotiation_timeout_ms;
-    uint64_t now_ms;                    /**< Last tick timestamp. 0 = never ticked. */
+    uint64_t now_ms;                    /**< Last monotonic tick timestamp */
+    bool clock_started;
 
     /* Rate limits (item 31). Token-bucket state per byte-stream and per-IAC
      * frame. Rates in units-per-second; zero disables that bucket. Requires
@@ -520,6 +523,10 @@ struct telnetty_context {
                                          *   goes negative and we know to trip. */
     int64_t  iac_tokens;
     uint64_t rate_refill_ms;            /**< Last bucket refill timestamp. */
+    uint16_t bytes_fraction, iac_fraction; /**< Thousandths of a token */
+    bool rx_strict, rx_failed, rx_started;
+    uint16_t rx_reply_limit, rx_reply_pending;
+    uint64_t rx_reply_used;
 
     /* Nesting depth of in_hook calls. While > 0, telnetty_process() parses
      * directly instead of re-entering the hook, so a hook can feed its
@@ -529,13 +536,16 @@ struct telnetty_context {
     /* out_buffer length as of the last sanctioned write. Only consulted
      * when TELNETTY_DEBUG_OUT_HOOK is defined (see telnetty_out_write). */
     size_t out_checked_len;
-    bool out_failed;                    /**< An output filter failed; retire stream */
+    bool out_failed;                    /**< Output filter or progress deadline failed; retire stream */
     telnetty_buffer_t* out_drain;        /**< Detached/standby buffer, NULL in legacy mode */
     size_t out_pending_limit;            /**< Aggregate wire backlog bound */
     uint64_t out_generation;
     size_t out_app_limit;    /**< Nonzero enables reserve and hysteresis */
     size_t out_high, out_low, out_wait_wire;
     bool out_paused, out_failure_notified;
+    uint32_t out_stall_ms;
+    bool out_stall_active;
+    uint64_t out_progress_ms;
     telnetty_output_flow_callback_t out_flow_cb;
     void* out_flow_data;
     void (*terminal_observer)(struct telnetty_context*, uint8_t, void*);
@@ -766,7 +776,18 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send(telnetty_co
 static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send_sb(telnetty_context_t* ctx,
     uint8_t option, const uint8_t* data, size_t length, telnetty_output_class_t cls);
 
-/* True means retire the stream; a stateful filter cannot roll back. */
+/* Optional progress deadline, in drain mode. Zero disables; setting a
+ * nonzero timeout starts a fresh interval for any current backlog. Clock
+ * is caller-owned via tick. Only positive acknowledged writes renew it.
+ * On expiry mark output failed, wake flow waiter, emit OUTPUT_STALL.
+ * No allocation, owner thread only, 0 success / -1 invalid or failed. */
+static TELNETTY_UNUSED int telnetty_output_set_stall_timeout(telnetty_context_t* ctx, uint32_t ms);
+/* True and absolute monotonic deadline when armed; otherwise false.
+ * Caller owns timer, scheduler cancellation and context lifetime. */
+static TELNETTY_UNUSED bool telnetty_output_stall_deadline(const telnetty_context_t* ctx,
+    uint64_t* deadline_ms);
+/* True means retire the stream; a filter cannot roll back, nor can a
+ * stalled output stream resume after its deadline. */
 static inline bool telnetty_output_failed(const telnetty_context_t* ctx) {
     return !ctx || ctx->out_failed;
 }
@@ -839,8 +860,8 @@ static TELNETTY_UNUSED int telnetty_get_stats(
  */
 static inline TELNETTY_UNUSED bool telnetty_is_negotiating(telnetty_context_t* ctx, uint8_t option) {
     telnetty_option_t* opt = ctx->options[option];
-    return opt && (opt->us == TELNETTY_Q_WANTYES || opt->us == TELNETTY_Q_WANTNO ||
-                   opt->him == TELNETTY_Q_WANTYES || opt->him == TELNETTY_Q_WANTNO);
+    return opt && ((opt->us >= TELNETTY_Q_WANTNO && opt->us <= TELNETTY_Q_WANTYES_OP) ||
+                   (opt->him >= TELNETTY_Q_WANTNO && opt->him <= TELNETTY_Q_WANTYES_OP));
 }
 
 /**
@@ -937,15 +958,23 @@ static TELNETTY_UNUSED void telnetty_log(
 
 /**
  * Set the negotiation timeout in milliseconds. Zero (the default) disables
- * timeouts entirely. Options currently mid-negotiation stay uncapped until
- * they next enter a WANT* state after a fresh send_option — the timeout
- * applies to future initiations, not retroactively.
+ * timeouts entirely and revokes outstanding special reply credits.
+ * Existing armed deadlines survive nonzero-to-nonzero changes;
+ * unstamped pending options receive a deadline on the next tick.
  */
 static inline TELNETTY_UNUSED void telnetty_set_negotiation_timeout(
     telnetty_context_t* ctx,
     uint32_t ms
 ) {
-    if (ctx) ctx->negotiation_timeout_ms = ms;
+    if (!ctx) return;
+    ctx->negotiation_timeout_ms = ms;
+    if (!ms) {
+        for (unsigned i=0;i<256u;++i) {
+            telnetty_option_t* opt = ctx->options[i];
+            if (opt) { opt->deadline_ms = 0; opt->reply_credit = 0; }
+        }
+        ctx->rx_reply_pending = 0;
+    }
 }
 
 #ifdef TELNETTY_IMPLEMENTATION
@@ -964,11 +993,12 @@ static TELNETTY_UNUSED void telnetty_tick(
 
 /**
  * Configure inbound rate limits. `bytes_per_sec` caps total bytes fed
- * through telnetty_process(); `iac_per_sec` caps IAC-prefixed frames
- * (commands + option negotiations + SB). Zero disables that bucket.
- * Enforcement requires the caller to be driving telnetty_tick(); an
- * unticked context skips enforcement entirely. Trips fire EVENT_ERROR
- * with TELNETTY_ERR_RATE_LIMIT and the offending bytes/frame are dropped.
+ * through the TELNET parser; `iac_per_sec` caps IAC octets (including
+ * escaped pairs), not logical frames. Zero disables that bucket.
+ * Enforcement requires the caller to drive telnetty_tick(); an unticked
+ * context skips enforcement. Legacy trips return 0 and drop the read;
+ * opt-in strict admission returns -1, retires input and may already
+ * have dispatched earlier parse units. Both report ERR_RATE_LIMIT.
  */
 static inline TELNETTY_UNUSED void telnetty_set_rate_limit(
     telnetty_context_t* ctx,
@@ -982,6 +1012,36 @@ static inline TELNETTY_UNUSED void telnetty_set_rate_limit(
     ctx->bytes_tokens = (int64_t)bytes_per_sec;
     ctx->iac_tokens   = (int64_t)iac_per_sec;
     ctx->rate_refill_ms = ctx->now_ms;
+    ctx->bytes_fraction = ctx->iac_fraction = 0;
+}
+
+/* Opt into stream-aware receive admission, once in DATA before input.
+ * max_replies 0 = strict accounting without reply credits (baseline).
+ * 1..512 = at most that many outstanding credited WANT directions;
+ * requires a nonzero negotiation timeout. Future successful requests
+ * only; replies must match the outstanding option and direction.
+ * Rate limit violation is terminal (-1), not a replayable dropped read.
+ * Charge decoded TELNET bytes, not compressed wire bytes; the transport
+ * owns a separate wire/decompression budget. Owner thread, no allocation.
+ * Return 0 on success, -1 invalid unchanged. */
+static inline TELNETTY_UNUSED int telnetty_receive_credit_configure(
+    telnetty_context_t* ctx, uint16_t max_replies) {
+    if (!ctx || ctx->rx_strict || ctx->state != TELNETTY_STATE_DATA ||
+        ctx->rx_started || max_replies > 512u ||
+        (max_replies && !ctx->negotiation_timeout_ms)) return -1;
+    ctx->rx_strict = true;
+    ctx->rx_reply_limit = max_replies;
+    return 0;
+}
+/* Outstanding credited directions and cumulative matched credit use. */
+static inline TELNETTY_UNUSED uint16_t telnetty_receive_reply_credit(const telnetty_context_t* ctx) {
+    return ctx ? ctx->rx_reply_pending : 0;
+}
+static inline TELNETTY_UNUSED uint64_t telnetty_receive_reply_used(const telnetty_context_t* ctx) {
+    return ctx ? ctx->rx_reply_used : 0;
+}
+static inline TELNETTY_UNUSED bool telnetty_receive_failed(const telnetty_context_t* ctx) {
+    return !ctx || ctx->rx_failed;
 }
 
 /** Internal helper: record and dispatch an EVENT_ERROR. `msg` may be NULL. */
@@ -1034,44 +1094,91 @@ static TELNETTY_UNUSED void telnetty_log(
 }
 
 static inline void telnetty__rate_refill(telnetty_context_t* ctx);
+static TELNETTY_UNUSED void telnetty__flow_refresh(telnetty_context_t* ctx);
 
-/* True while either side of the option is mid-negotiation (WANT*). */
+static inline bool telnetty__q_pending(uint8_t q) {
+    return q >= TELNETTY_Q_WANTNO && q <= TELNETTY_Q_WANTYES_OP;
+}
 static inline bool telnetty__option_pending(const telnetty_option_t* opt) {
-    uint8_t us = opt->us, him = opt->him;
-    return us  == TELNETTY_Q_WANTYES || us  == TELNETTY_Q_WANTNO ||
-           us  == TELNETTY_Q_WANTYES_OP || us  == TELNETTY_Q_WANTNO_OP ||
-           him == TELNETTY_Q_WANTYES || him == TELNETTY_Q_WANTNO ||
-           him == TELNETTY_Q_WANTYES_OP || him == TELNETTY_Q_WANTNO_OP;
+    return telnetty__q_pending(opt->us) || telnetty__q_pending(opt->him);
+}
+static inline uint64_t telnetty__deadline(uint64_t now, uint32_t ms) {
+    return now > UINT64_MAX - ms ? UINT64_MAX : now + ms;
+}
+enum { TELNETTY__REPLY_US = 1u, TELNETTY__REPLY_HIM = 2u };
+static inline void telnetty__reply_mint(telnetty_context_t* ctx,
+    telnetty_option_t* opt, uint8_t direction) {
+    if (ctx->rx_reply_pending < ctx->rx_reply_limit && ctx->negotiation_timeout_ms &&
+        !(opt->reply_credit & direction)) {
+        opt->reply_credit |= direction;
+        ++ctx->rx_reply_pending;
+    }
+}
+static inline void telnetty__reply_release(telnetty_context_t* ctx,
+    telnetty_option_t* opt, uint8_t mask) {
+    if ((opt->reply_credit & mask) & TELNETTY__REPLY_US) --ctx->rx_reply_pending;
+    if ((opt->reply_credit & mask) & TELNETTY__REPLY_HIM) --ctx->rx_reply_pending;
+    opt->reply_credit &= (uint8_t)~mask;
+}
+
+/* Start, stop or renew the progress clock at complete queue mutations.
+ * Enqueue does not renew an already-running timer. */
+static inline void telnetty__output_progress(telnetty_context_t* ctx, bool wrote) {
+    if (!ctx->out_stall_ms || !ctx->clock_started || ctx->out_failed) return;
+    if (!telnetty_output_pending(ctx)) {
+        ctx->out_stall_active = false;
+    } else if (!ctx->out_stall_active || wrote) {
+        ctx->out_stall_active = true;
+        ctx->out_progress_ms = ctx->now_ms;
+    }
+}
+static TELNETTY_UNUSED bool telnetty_output_stall_deadline(const telnetty_context_t* ctx,
+    uint64_t* deadline_ms) {
+    if (!ctx || !deadline_ms || !ctx->out_stall_active || ctx->out_failed) return false;
+    *deadline_ms = telnetty__deadline(ctx->out_progress_ms,ctx->out_stall_ms);
+    return true;
+}
+static TELNETTY_UNUSED int telnetty_output_set_stall_timeout(telnetty_context_t* ctx, uint32_t ms) {
+    if (!ctx || !ctx->out_drain || ctx->out_failed) return -1;
+    ctx->out_stall_ms = ms;
+    ctx->out_stall_active = false;
+    telnetty__output_progress(ctx,false);
+    return 0;
 }
 
 static TELNETTY_UNUSED void telnetty_tick(telnetty_context_t* ctx, uint64_t now_ms) {
-    if (!ctx) return;
+    if (!ctx || (ctx->clock_started && now_ms < ctx->now_ms)) return;
+    if (!ctx->clock_started) {
+        ctx->clock_started = true;
+        ctx->rate_refill_ms = now_ms;
+    }
     ctx->now_ms = now_ms;
     telnetty__rate_refill(ctx);
+    if (ctx->out_stall_ms && !ctx->out_failed) {
+        telnetty__output_progress(ctx,false);
+        /* Saturate at UINT64_MAX, matching the deadline query. */
+        if (ctx->out_stall_active && now_ms >= telnetty__deadline(ctx->out_progress_ms,ctx->out_stall_ms)) {
+            ctx->out_failed = true;
+            ctx->out_stall_active = false;
+            telnetty__flow_refresh(ctx);
+            telnetty_report_error(ctx,TELNETTY_ERR_OUTPUT_STALL,"output made no write progress");
+        }
+    }
     for (int i = 0; i < 256; i++) {
         telnetty_option_t* opt = ctx->options[i];
         if (!opt) continue;
         if (!opt->deadline_ms) {
-            /* Initiated before the clock was known (send_option ran before
-             * the first tick): start its timeout now. */
+            /* Initiated before the first clock tick. */
             if (ctx->negotiation_timeout_ms && telnetty__option_pending(opt))
-                opt->deadline_ms = now_ms + (uint64_t)ctx->negotiation_timeout_ms;
+                opt->deadline_ms = telnetty__deadline(now_ms,ctx->negotiation_timeout_ms);
             continue;
         }
         if (now_ms < opt->deadline_ms) continue;
-
-        /* Timed out. Drop back to Q_NO on any pending side so the caller
-         * can re-initiate cleanly. */
-        uint8_t us  = opt->us, him = opt->him;
-        int us_pending  = (us  == TELNETTY_Q_WANTYES || us  == TELNETTY_Q_WANTNO ||
-                           us  == TELNETTY_Q_WANTYES_OP || us  == TELNETTY_Q_WANTNO_OP);
-        int him_pending = (him == TELNETTY_Q_WANTYES || him == TELNETTY_Q_WANTNO ||
-                           him == TELNETTY_Q_WANTYES_OP || him == TELNETTY_Q_WANTNO_OP);
-        if (us_pending)  opt->us  = TELNETTY_Q_NO;
-        if (him_pending) opt->him = TELNETTY_Q_NO;
+        if (telnetty__q_pending(opt->us)) opt->us = TELNETTY_Q_NO;
+        if (telnetty__q_pending(opt->him)) opt->him = TELNETTY_Q_NO;
+        telnetty__reply_release(ctx,opt,TELNETTY__REPLY_US | TELNETTY__REPLY_HIM);
         opt->deadline_ms = 0;
         telnetty__option_observe(ctx, (uint8_t)i);
-
         telnetty_report_error(ctx, TELNETTY_ERR_TIMEOUT,
                               "option negotiation timed out");
     }
@@ -1232,10 +1339,8 @@ static TELNETTY_UNUSED telnetty_option_t* telnetty_ensure_option(
  * sanctioned writes means something appended around the out_hook. */
 static inline void telnetty__out_sync(telnetty_context_t* ctx) {
     ctx->out_checked_len = ctx->out_buffer ? ctx->out_buffer->length : 0;
+    if (ctx->out_stall_ms) telnetty__output_progress(ctx,false);
 }
-
-/* Call only at a complete queue mutation, after restoring full credit. */
-static TELNETTY_UNUSED void telnetty__flow_refresh(telnetty_context_t* ctx);
 
 /* All outbound bytes go through here so MCCP can wrap the stream. The only
  * other legitimate out_buffer writers are the out_hook itself and the
@@ -1488,26 +1593,68 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
 static TELNETTY_UNUSED void telnetty__discard_sb(telnetty_context_t* ctx,
                                                 telnetty_error_t err, const char* msg);
 
-/* Refill token buckets based on elapsed ms since last refill. Caps at one
- * full second's worth so an idle connection can't stockpile burst credit. */
+/* Retain fractional tokens across frequent ticks. elapsed >= 1 s
+ * saturates directly; the bounded multiply below cannot overflow. */
+static inline void telnetty__refill_bucket(uint32_t rate, uint64_t elapsed,
+    int64_t* tokens, uint16_t* fraction) {
+    if (!rate) return;
+    if (elapsed >= 1000u || *tokens >= (int64_t)rate) {
+        *tokens = (int64_t)rate;
+        *fraction = 0;
+        return;
+    }
+    uint64_t scaled = elapsed * (uint64_t)rate + *fraction;
+    *tokens += (int64_t)(scaled / 1000u);
+    if (*tokens >= (int64_t)rate) {
+        *tokens = (int64_t)rate;
+        *fraction = 0;
+    } else *fraction = (uint16_t)(scaled % 1000u);
+}
 static inline void telnetty__rate_refill(telnetty_context_t* ctx) {
-    if (!ctx->now_ms) return;
-    if (!ctx->rate_refill_ms) { ctx->rate_refill_ms = ctx->now_ms; return; }
-    if (ctx->now_ms <= ctx->rate_refill_ms) return;
+    if (!ctx->clock_started || ctx->now_ms <= ctx->rate_refill_ms) return;
     uint64_t elapsed = ctx->now_ms - ctx->rate_refill_ms;
-    if (ctx->rate_bytes_per_sec) {
-        int64_t add = (int64_t)((elapsed * ctx->rate_bytes_per_sec) / 1000ULL);
-        ctx->bytes_tokens += add;
-        if (ctx->bytes_tokens > (int64_t)ctx->rate_bytes_per_sec)
-            ctx->bytes_tokens = (int64_t)ctx->rate_bytes_per_sec;
-    }
-    if (ctx->rate_iac_per_sec) {
-        int64_t add = (int64_t)((elapsed * ctx->rate_iac_per_sec) / 1000ULL);
-        ctx->iac_tokens += add;
-        if (ctx->iac_tokens > (int64_t)ctx->rate_iac_per_sec)
-            ctx->iac_tokens = (int64_t)ctx->rate_iac_per_sec;
-    }
+    telnetty__refill_bucket(ctx->rate_bytes_per_sec,elapsed,&ctx->bytes_tokens,&ctx->bytes_fraction);
+    telnetty__refill_bucket(ctx->rate_iac_per_sec,elapsed,&ctx->iac_tokens,&ctx->iac_fraction);
     ctx->rate_refill_ms = ctx->now_ms;
+}
+
+/* Strict mode charges both dimensions before dispatching a parse unit.
+ * A negative result is terminal for the receive stream. */
+static inline bool telnetty__rx_charge(telnetty_context_t* ctx, size_t bytes, unsigned iacs) {
+    if (!ctx->clock_started) return true;
+    if ((ctx->rate_bytes_per_sec && (int64_t)bytes > ctx->bytes_tokens) ||
+        (ctx->rate_iac_per_sec && (int64_t)iacs > ctx->iac_tokens)) {
+        ctx->rx_failed = true;
+        telnetty_report_error(ctx,TELNETTY_ERR_RATE_LIMIT,"inbound stream rate exceeded");
+        return false;
+    }
+    if (ctx->rate_bytes_per_sec) ctx->bytes_tokens -= (int64_t)bytes;
+    if (ctx->rate_iac_per_sec) ctx->iac_tokens -= (int64_t)iacs;
+    return true;
+}
+/* DATA's IAC and the negotiation command prefix are deferred (at most
+ * two bytes). On the option byte, match the ledger before dispatch.
+ * Everything else pays ordinary rate credit; an SB is never exempt. */
+static inline bool telnetty__rx_charge_byte(telnetty_context_t* ctx, uint8_t byte) {
+    if (ctx->state == TELNETTY_STATE_DATA && byte == TELNETTY_IAC) return true;
+    if (ctx->state == TELNETTY_STATE_IAC) {
+        if (byte == TELNETTY_WILL || byte == TELNETTY_WONT ||
+            byte == TELNETTY_DO || byte == TELNETTY_DONT) return true;
+        return telnetty__rx_charge(ctx,2u,1u+(byte == TELNETTY_IAC ? 1u : 0u));
+    }
+    if (ctx->state == TELNETTY_STATE_NEGOTIATION) {
+        bool us = ctx->iac_state == TELNETTY_DO || ctx->iac_state == TELNETTY_DONT;
+        uint8_t direction = us ? TELNETTY__REPLY_US : TELNETTY__REPLY_HIM;
+        telnetty_option_t* opt = ctx->options[byte];
+        if (ctx->rx_reply_pending && opt && (opt->reply_credit & direction) &&
+            telnetty__q_pending(us ? opt->us : opt->him)) {
+            telnetty__reply_release(ctx,opt,direction);
+            ++ctx->rx_reply_used;
+            return true;
+        }
+        return telnetty__rx_charge(ctx,3u,1u+(byte == TELNETTY_IAC ? 1u : 0u));
+    }
+    return telnetty__rx_charge(ctx,1u,byte == TELNETTY_IAC ? 1u : 0u);
 }
 
 /* Hand wire bytes to the inbound hook. Wire bytes are counted here; the
@@ -1538,7 +1685,8 @@ static TELNETTY_UNUSED int telnetty_process(
     size_t length
 ) {
     if (!ctx || !data || !length) return 0; /* legacy null/empty no-op */
-    if (length > (size_t)INT_MAX) return -1;
+    if (ctx->rx_failed || length > (size_t)INT_MAX) return -1;
+    ctx->rx_started = true;
     if (ctx->in_hook && ctx->in_hook_depth == 0)
         return telnetty__run_in_hook(ctx, data, length);
     return telnetty__parse(ctx, data, length);
@@ -1551,7 +1699,9 @@ static TELNETTY_UNUSED int telnetty__parse(
 ) {
     /* Rate limit: byte bucket. Enforcement only kicks in once the caller
      * has driven telnetty_tick(); an unticked context skips it. */
-    if (ctx->now_ms && ctx->rate_bytes_per_sec) {
+    bool strict = ctx->rx_strict;
+    if (strict) telnetty__rate_refill(ctx);
+    if (!strict && ctx->clock_started && ctx->rate_bytes_per_sec) {
         telnetty__rate_refill(ctx);
         if (ctx->bytes_tokens < (int64_t)length) {
             telnetty_report_error(ctx, TELNETTY_ERR_RATE_LIMIT,
@@ -1564,7 +1714,7 @@ static TELNETTY_UNUSED int telnetty__parse(
     }
 
     /* Rate limit: IAC bucket — count IACs in this batch up front. */
-    if (ctx->now_ms && ctx->rate_iac_per_sec) {
+    if (!strict && ctx->clock_started && ctx->rate_iac_per_sec) {
         telnetty__rate_refill(ctx);
         int64_t iac_count = 0;
         for (size_t k = 0; k < length; k++) if (data[k] == TELNETTY_IAC) iac_count++;
@@ -1604,6 +1754,7 @@ static TELNETTY_UNUSED int telnetty__parse(
             size_t rem = length - i;
             const uint8_t* iac = (const uint8_t*)memchr(p, TELNETTY_IAC, rem);
             size_t run = iac ? (size_t)(iac - p) : rem;
+            if (strict && !telnetty__rx_charge(ctx,run,0)) return -1;
             telnetty__emit_data(ctx, p, run);
             processed += (int)run;
             i += run;
@@ -1613,6 +1764,7 @@ static TELNETTY_UNUSED int telnetty__parse(
         if (ctx->state == TELNETTY_STATE_SUBNEG_DISCARD && data[i] != TELNETTY_IAC) {
             const uint8_t* iac = (const uint8_t*)memchr(data + i, TELNETTY_IAC, length - i);
             size_t run = iac ? (size_t)(iac - (data + i)) : length - i;
+            if (strict && !telnetty__rx_charge(ctx,run,0)) return -1;
             i += run;
             processed += (int)run;
             continue;
@@ -1628,6 +1780,7 @@ static TELNETTY_UNUSED int telnetty__parse(
             size_t rem = length - i;
             const uint8_t* iac = (const uint8_t*)memchr(p, TELNETTY_IAC, rem);
             size_t run = iac ? (size_t)(iac - p) : rem;
+            if (strict && !telnetty__rx_charge(ctx,run,0)) return -1;
 
             size_t cap = telnetty__sb_cap(ctx);
             size_t cap_left = ctx->sb_length < cap ? cap - ctx->sb_length : 0;
@@ -1651,6 +1804,7 @@ static TELNETTY_UNUSED int telnetty__parse(
             continue;
         }
 
+        if (strict && !telnetty__rx_charge_byte(ctx,data[i])) return -1;
         int result = telnetty_process_byte(ctx, data[i]);
         if (result < 0) return result;
         processed++;
@@ -1782,6 +1936,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             case TELNETTY_Q_WANTYES_OP:
                 if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
                 opt->him = TELNETTY_Q_WANTNO;
+                telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_HIM);
                 fire = 1; ev = TELNETTY_EVENT_WILL;
                 break;
             }
@@ -1808,6 +1963,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                  * WILL from the peer will drive the settled event. */
                 if (telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option) < 0) return -1;
                 opt->him = TELNETTY_Q_WANTYES;
+                telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_HIM);
                 break;
             case TELNETTY_Q_WANTYES:
             case TELNETTY_Q_WANTYES_OP:
@@ -1845,6 +2001,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             case TELNETTY_Q_WANTYES_OP:
                 if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
                 opt->us = TELNETTY_Q_WANTNO;
+                telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_US);
                 fire = 1; ev = TELNETTY_EVENT_DO;
                 break;
             }
@@ -1869,6 +2026,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                  * don't fire the user-facing settled event yet. */
                 if (telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option) < 0) return -1;
                 opt->us = TELNETTY_Q_WANTYES;
+                telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_US);
                 break;
             case TELNETTY_Q_WANTYES:
             case TELNETTY_Q_WANTYES_OP:
@@ -2164,6 +2322,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         case TELNETTY_Q_NO:
             if (telnetty_send_negotiate_raw(ctx, TELNETTY_WILL, option) < 0) return -1;
             opt->us = TELNETTY_Q_WANTYES;
+            telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_US);
             break;
         case TELNETTY_Q_YES:
             /* already enabled */
@@ -2186,6 +2345,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         case TELNETTY_Q_YES:
             if (telnetty_send_negotiate_raw(ctx, TELNETTY_WONT, option) < 0) return -1;
             opt->us = TELNETTY_Q_WANTNO;
+            telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_US);
             break;
         case TELNETTY_Q_NO:
             break;
@@ -2208,6 +2368,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         case TELNETTY_Q_NO:
             if (telnetty_send_negotiate_raw(ctx, TELNETTY_DO, option) < 0) return -1;
             opt->him = TELNETTY_Q_WANTYES;
+            telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_HIM);
             break;
         case TELNETTY_Q_YES:
             break;
@@ -2229,6 +2390,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         case TELNETTY_Q_YES:
             if (telnetty_send_negotiate_raw(ctx, TELNETTY_DONT, option) < 0) return -1;
             opt->him = TELNETTY_Q_WANTNO;
+            telnetty__reply_mint(ctx,opt,TELNETTY__REPLY_HIM);
             break;
         case TELNETTY_Q_NO:
             break;
@@ -2254,14 +2416,14 @@ static TELNETTY_UNUSED int telnetty_send_option(
      * and no deadline is set. Idempotent: an already-pending option keeps
      * its earlier deadline until it settles. Before the first tick the
      * clock is unknown, so telnetty_tick stamps those on its first call. */
-    if (ctx->negotiation_timeout_ms && !opt->deadline_ms && ctx->now_ms) {
+    if (ctx->negotiation_timeout_ms && !opt->deadline_ms && ctx->clock_started) {
         uint8_t us = opt->us, him = opt->him;
         int us_pending  = (us  == TELNETTY_Q_WANTYES || us  == TELNETTY_Q_WANTNO ||
                            us  == TELNETTY_Q_WANTYES_OP || us  == TELNETTY_Q_WANTNO_OP);
         int him_pending = (him == TELNETTY_Q_WANTYES || him == TELNETTY_Q_WANTNO ||
                            him == TELNETTY_Q_WANTYES_OP || him == TELNETTY_Q_WANTNO_OP);
         if (us_pending || him_pending) {
-            opt->deadline_ms = ctx->now_ms + (uint64_t)ctx->negotiation_timeout_ms;
+            opt->deadline_ms = telnetty__deadline(ctx->now_ms,ctx->negotiation_timeout_ms);
         }
     }
 
@@ -2587,6 +2749,7 @@ static TELNETTY_UNUSED int telnetty_output_consume(telnetty_context_t* ctx,
     d->offset += written;
     if (d->offset == d->length) telnetty_buffer_reset(d);
     telnetty__output_budget(ctx);
+    if (written && ctx->out_stall_ms) telnetty__output_progress(ctx,true);
     if (written && ctx->out_app_limit) telnetty__flow_refresh(ctx);
     return 0;
 }
