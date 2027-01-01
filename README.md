@@ -422,8 +422,28 @@ For negotiation pacing, use logical protocol credit (11 bytes per raw
 three-byte request) rather than wire credit. Protocol boundaries such as
 STARTTLS must be drained before switching the underlying transport.
 
-The pump currently flushes each logical record separately. No automatic
-flush coalescing or latency timer is introduced in this revision.
+By default the pump flushes each logical record separately. After enabling
+the logical queue, optionally call `telnetty_output_submit_batch(ctx, 16)`
+with both queues empty. The limit is 1..64 records. Only adjacent application
+DATA records already in the queue share a sync flush; raw commands, SB
+(including application SB), START/FINISH, and the current queue tail remain
+flush boundaries. A decision is latched across partial pump calls. There is
+no timer and a single prompt never waits for future input. The wire class of
+each record is unchanged; protocol reserve cannot be consumed by app data.
+Previously accepted data may be retained in the compressor until the
+current group flushes, so drain **both** queues as before.
+
+`benchmarks/bench_compression_batch.c` compares equal bursts at grouping
+limits 1 and 16 (median five streams, GCC 14.2, Xeon Platinum 8573C,
+zlib 1.3.1 level 6, C99 `-O3 -march=native`, drain per burst).
+The corpus repeats 128 frames; these are synthetic costs, not socket latency.
+
+| Payload | Burst | Per-record µs/frame | Grouped µs/frame | Wire/input before → after |
+|---|---:|---:|---:|---:|
+| 64 B text | 1 | 1.701 | 1.749 | 13.85% → 13.85% |
+| 64 B text | 4 | 1.939 | 0.846 | 13.85% → 3.89% |
+| 64 B text | 16 | 2.147 | 0.405 | 13.85% → 1.86% |
+| 512 B random | 16 | 50.549 | 13.532 | 102.32% → 100.49% |
 
 ### Compression benchmark
 
@@ -853,11 +873,45 @@ MCCP1 negotiates the legacy option but does not inflate its stream. We implement
 
 **TLS has a boundary.** The StartTLS helpers only signal `FOLLOWS`. Your application must switch to a TLS implementation and manage the socket transition. Telnetty does not provide TLS or WebSocket framing.
 
+## Client-family compatibility identity
+
+`telnetty_fingerprint.h` is a standalone C99 value API (no implementation
+define, allocation, registry mutation, active probes, or global identity).
+It classifies explicit software claims, never guesses negotiated
+capabilities or authenticates clients. Use the existing terminal snapshot
+for actual color/charset/geometry and negotiated option state for GMCP/MSDP.
+
+Initialize one `telnetty_fingerprint_state_t` per connection using
+`telnetty_fingerprint_init(&fp, NULL, 0)`. Custom alias tables are optional
+immutable caller-owned data. Use `telnetty_fingerprint_observe_terminal`
+in the existing terminal watch callback; the MTTS client field is observed,
+not the emulation field. For legacy TTYPE, deliberately pass an explicit
+identity string to `telnetty_fingerprint_observe_ttype` (generic terminal
+names remain unknown). In the existing SE event callback, after checking
+GMCP is negotiated on the expected side, pass the raw length-delimited SB
+payload to `telnetty_fingerprint_observe_gmcp`. This does not replace or
+register application callbacks. Applications with their own JSON decoder
+can instead pass validated fields to `telnetty_fingerprint_observe_hello`.
+
+Each accepted observation returns 1 if classification changed, 0 otherwise;
+-1 indicates invalid input without modifying prior evidence. Read
+`telnetty_fingerprint_get(&fp)` on the serialized owner, or copy the
+pointer-free result by value under the application's synchronization.
+Two consistent explicit sources are *corroborated*, not authenticated;
+contradictions abstain. The latest valid observation replaces the previous
+claim from that source. Reset state per connection; no unique device IDs or
+cross-session tracking. The raw GMCP adapter intentionally bounds messages
+to 1024 bytes, keys/identity to 127 printable ASCII bytes, nesting to eight,
+and rejects unsupported raw non-ASCII JSON rather than truncating. The
+separate decoded-identity API avoids imposing this JSON subset on callers.
+See `docs/client-compatibility.md` for provenance and replay strategy.
+
 ## Where to look next
 
 - `include/telnetty_core.h` — parser, context, negotiation, send and receive
 - `include/telnetty_options.h` — standard TELNET options
 - `include/telnetty_mud.h` — MUD protocols and their callback APIs
+- `include/telnetty_fingerprint.h` — per-connection client-family compatibility identity
 - `include/telnetty_compression.h` — zlib-backed compression helpers
 - `include/telnetty_events.h` — extended events and priorities
 - `include/telnetty_buffer.h` — buffers, chains, pools, and queues

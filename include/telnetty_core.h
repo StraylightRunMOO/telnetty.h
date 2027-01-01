@@ -418,17 +418,19 @@ enum {
     TELNETTY__SUBMIT_HEADER = 8u,
     TELNETTY__SUBMIT_BYTES = 0u,
     TELNETTY__SUBMIT_START = 1u,
-    TELNETTY__SUBMIT_FINISH = 2u
+    TELNETTY__SUBMIT_FINISH = 2u,
+    TELNETTY__SUBMIT_BATCHABLE = 1u
 };
 /* Internal codec step; source/destination borrowed for this call only.
  * No callbacks, no queue mutation. START/FINISH have no source bytes. */
 typedef telnetty_output_status_t (*telnetty__submit_step_t)(
-    telnetty_context_t*, uint8_t, uint8_t, const uint8_t*, size_t, bool,
+    telnetty_context_t*, uint8_t, uint8_t, const uint8_t*, size_t, bool, bool,
     uint8_t*, size_t, size_t*, size_t*, bool*);
 typedef struct {
     uint8_t* data;
     size_t capacity, app_limit, head, used, cursor, wait_bytes;
-    bool owned, failed_notified;
+    bool owned, failed_notified, record_started, skip_flush;
+    unsigned batch_limit, batch_count;
     uint8_t tail_codec, active_codec;
     telnetty__submit_step_t step;
     telnetty_output_flow_callback_t callback;
@@ -834,6 +836,13 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send_sb(telnetty
 static TELNETTY_UNUSED int telnetty_output_submit_enable(telnetty_context_t* ctx,
     uint8_t* storage, size_t capacity, size_t reserve,
     telnetty_output_flow_callback_t cb, void* user_data);
+/* Opt-in coalescing of already queued adjacent application DATA records.
+ * max_records 1 = per-record flush (default), 2..64 = group limit.
+ * Owner only, both queues must be empty; no allocation or timer.
+ * Protocol and SB records remain barriers; never wait for future input.
+ * 0 success, -1 invalid/busy, unchanged. */
+static TELNETTY_UNUSED int telnetty_output_submit_batch(telnetty_context_t* ctx,
+    unsigned max_records);
 /* Logical retained bytes (including headers and the current partial
  * record) and application/protocol admission credit. No allocations. */
 static TELNETTY_UNUSED size_t telnetty_output_submit_pending(const telnetty_context_t* ctx);
@@ -2903,7 +2912,7 @@ static TELNETTY_UNUSED int telnetty_output_consume(telnetty_context_t* ctx,
     return 0;
 }
 
-/* Logical records: a ring of [u32 encoded length, class, action, codec, 0]
+/* Logical records: a ring of [u32 encoded length, class, action, codec, flags]
  * followed by escaped TELNET bytes. No struct alignment/padding assumptions.
  * Keep a whole record charged until its flush/barrier completes. */
 static inline size_t telnetty__submit_index(const telnetty__submit_queue_t* q, size_t off) {
@@ -2928,11 +2937,11 @@ static inline void telnetty__submit_get(const telnetty__submit_queue_t* q,
     if (n > first) memcpy(data + first,q->data,n - first);
 }
 static inline void telnetty__submit_header(telnetty__submit_queue_t* q,
-    size_t* at, size_t n, uint8_t cls, uint8_t action, uint8_t codec) {
+    size_t* at, size_t n, uint8_t cls, uint8_t action, uint8_t codec, uint8_t flags) {
     uint32_t size = (uint32_t)n;
     uint8_t h[TELNETTY__SUBMIT_HEADER] = {
         (uint8_t)(size >> 24), (uint8_t)(size >> 16), (uint8_t)(size >> 8), (uint8_t)size,
-        cls, action, codec, 0
+        cls, action, codec, flags
     };
     telnetty__submit_put(q,at,h,sizeof(h));
 }
@@ -2982,9 +2991,18 @@ static TELNETTY_UNUSED int telnetty_output_submit_enable(telnetty_context_t* ctx
     q->owned = !storage;
     q->capacity = capacity;
     q->app_limit = capacity - reserve;
+    q->batch_limit = 1;
     q->callback = cb;
     q->callback_data = user_data;
     ctx->out_submit = q;
+    return 0;
+}
+static TELNETTY_UNUSED int telnetty_output_submit_batch(telnetty_context_t* ctx,
+    unsigned max_records) {
+    if (!ctx || !ctx->out_submit || ctx->out_failed || max_records < 1u ||
+        max_records > 64u || ctx->out_submit->used || telnetty_output_pending(ctx))
+        return -1;
+    ctx->out_submit->batch_limit = max_records;
     return 0;
 }
 static TELNETTY_UNUSED int telnetty_output_submit_arm(telnetty_context_t* ctx, size_t needed) {
@@ -3027,7 +3045,8 @@ static TELNETTY_UNUSED telnetty_submit_result_t telnetty__submit_frame(
     }
     telnetty__out_verify(ctx);
     size_t at = telnetty__submit_index(q,q->used);
-    telnetty__submit_header(q,&at,encoded,(uint8_t)cls,TELNETTY__SUBMIT_BYTES,0);
+    telnetty__submit_header(q,&at,encoded,(uint8_t)cls,TELNETTY__SUBMIT_BYTES,0,
+        kind == TELNETTY__FRAME_DATA && cls == TELNETTY_OUTPUT_APPLICATION ? TELNETTY__SUBMIT_BATCHABLE : 0);
     if (sb) {
         const uint8_t h[] = {TELNETTY_IAC,TELNETTY_SB,option};
         telnetty__submit_put(q,&at,h,sizeof(h));
@@ -3085,7 +3104,7 @@ static TELNETTY_UNUSED telnetty_submit_result_t telnetty__submit_transition(
     }
     telnetty__out_verify(ctx);
     size_t at = telnetty__submit_index(q,q->used);
-    telnetty__submit_header(q,&at,0,TELNETTY_OUTPUT_PROTOCOL,action,codec);
+    telnetty__submit_header(q,&at,0,TELNETTY_OUTPUT_PROTOCOL,action,codec,0);
     q->step = step;
     q->tail_codec = action == TELNETTY__SUBMIT_START ? codec : 0;
     if (action == TELNETTY__SUBMIT_START) ctx->stats.bytes_sent += 5u;
@@ -3136,6 +3155,20 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_pump(telnetty_co
         size_t left = len - q->cursor;
         size_t run = q->capacity - pos;
         if (run > left) run = left;
+        /* Decide once, even if a later pump resumes a partially emitted
+         * flush. The next record must already exist; therefore skipping
+         * a flush cannot leave an empty logical queue with hidden work. */
+        if (!q->record_started) {
+            q->record_started = true;
+            q->skip_flush = false;
+            size_t cost = len + TELNETTY__SUBMIT_HEADER;
+            if (!plain && h[7] == TELNETTY__SUBMIT_BATCHABLE &&
+                q->batch_count + 1u < q->batch_limit && q->used > cost) {
+                uint8_t next[TELNETTY__SUBMIT_HEADER];
+                telnetty__submit_get(q,telnetty__submit_index(q,cost),next,sizeof(next));
+                q->skip_flush = next[7] == TELNETTY__SUBMIT_BATCHABLE;
+            }
+        }
         size_t done_in = 0, done_out = 0;
         bool done = false;
         if (plain) {
@@ -3157,7 +3190,7 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_pump(telnetty_co
             }
             r.status = q->step(ctx,action,
                 action == TELNETTY__SUBMIT_BYTES ? q->active_codec : codec,
-                run ? q->data + pos : NULL,run,run == left,
+                run ? q->data + pos : NULL,run,run == left,!q->skip_flush,
                 b->data + b->length,room,&done_in,&done_out,&done);
             if (r.status != TELNETTY_OUTPUT_OK) break;
             if (done_in > run || done_out > room || (done && done_in != left) ||
@@ -3174,6 +3207,9 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_pump(telnetty_co
             q->head = telnetty__submit_index(q,cost);
             q->used -= cost;
             q->cursor = 0;
+            q->batch_count = q->skip_flush ? q->batch_count + 1u : 0u;
+            q->record_started = false;
+            q->skip_flush = false;
         }
     }
     r.wire_bytes = b->length - before;

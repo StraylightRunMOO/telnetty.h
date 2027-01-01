@@ -820,7 +820,7 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp2_frame(
 
 #ifdef TELNETTY_HAVE_ZLIB
 static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
-    telnetty_context_t*, uint8_t, uint8_t, const uint8_t*, size_t, bool,
+    telnetty_context_t*, uint8_t, uint8_t, const uint8_t*, size_t, bool, bool,
     uint8_t*, size_t, size_t*, size_t*, bool*);
 #endif
 
@@ -1223,7 +1223,7 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp3_frame(
  * copies, no replay, and no borrowed pointer retained across a pump. */
 static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
     telnetty_context_t* ctx, uint8_t action, uint8_t codec,
-    const uint8_t* src, size_t n, bool final,
+    const uint8_t* src, size_t n, bool final, bool sync_flush,
     uint8_t* dst, size_t room, size_t* consumed, size_t* produced, bool* done) {
     void** stream;
     bool* compressing;
@@ -1270,7 +1270,7 @@ static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
     z_stream* z = (z_stream*)*stream;
     if (room > UINT_MAX) room = UINT_MAX;
     int flush = action == TELNETTY__SUBMIT_FINISH ? Z_FINISH :
-        (final ? Z_SYNC_FLUSH : Z_NO_FLUSH);
+        (final && sync_flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
     z->next_in = (Bytef*)src; z->avail_in = (uInt)n;
     z->next_out = dst; z->avail_out = (uInt)room;
     int rc = deflate(z,flush);
@@ -1293,7 +1293,7 @@ static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
             ctx->out_hook = NULL; ctx->out_frame_hook = NULL;
             *done = true;
         }
-    } else *done = final && complete;
+    } else *done = final && (sync_flush ? complete : *consumed == n);
     return TELNETTY_OUTPUT_OK;
 }
 #endif

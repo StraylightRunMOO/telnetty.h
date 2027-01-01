@@ -14,6 +14,9 @@
  *   - no error surfaces other than TELNETTY_ERR_PROTOCOL / _SB_OVERFLOW
  *     (both expected for adversarial input; anything else is a bug)
  *
+ * Identical seeded walks across chunk sizes must also produce identical
+ * parsed negotiation/SB event summaries (no application payload recorded).
+ *
  * We do NOT assert on specific out_buffer contents — the point is that no
  * corpus-derived transition, in any chunking, blows up the parser.
  */
@@ -194,9 +197,32 @@ static int process_checked(telnetty_context_t* ctx, const uint8_t* bytes,
     return ctx->state == model->state ? 0 : -2;
 }
 
+/* Test-only semantic trace oracle: only parsed negotiation kinds/option
+ * numbers, never session payloads. Compare the exact histogram AND order
+ * checksum for the identical seeded walk under different read sizes. */
+typedef struct {
+    uint32_t counts[5][256];
+    uint64_t order;
+} maniac_semantics_t;
 static void err_cb(telnetty_context_t* ctx, telnetty_event_type_t ev,
                    const telnetty_event_data_union_t* d, void* ud) {
-    (void)ctx; (void)ud;
+    (void)ctx;
+    maniac_semantics_t* summary = (maniac_semantics_t*)ud;
+    if (summary && d) {
+        unsigned k=5, option=0;
+        switch(ev) {
+            case TELNETTY_EVENT_WILL: k=0; option=d->option.option; break;
+            case TELNETTY_EVENT_WONT: k=1; option=d->option.option; break;
+            case TELNETTY_EVENT_DO: k=2; option=d->option.option; break;
+            case TELNETTY_EVENT_DONT: k=3; option=d->option.option; break;
+            case TELNETTY_EVENT_SE: k=4; option=d->sub.option; break;
+            default: break;
+        }
+        if(k<5u) {
+            ++summary->counts[k][option];
+            summary->order=(summary->order ^ (uint64_t)(1u+k*256u+option))*UINT64_C(1099511628211);
+        }
+    }
     if (ev == TELNETTY_EVENT_ERROR && d) {
         error_hits++;
         last_error_code = d->error.code;
@@ -223,9 +249,9 @@ static int walk(
     const maniac_edge_t* edges,
     const maniac_row_t* rows,
     const maniac_edge2_t* edges2, int n_edges2,
-    int steps, size_t chunk_sz
+    int steps, size_t chunk_sz, maniac_semantics_t* summary
 ) {
-    telnetty_context_t* ctx = telnetty_create(err_cb, NULL);
+    telnetty_context_t* ctx = telnetty_create(err_cb, summary);
     if (!ctx) return -1;
 
     /* Register wide option support so negotiations settle (otherwise every
@@ -287,17 +313,19 @@ int main(int argc, char** argv) {
     int steps = 200;
     int seeds = 4;
     int verbose = 0;
+    int independent = 0;
 
     for (int a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--long")) { steps = 5000; seeds = 16; }
         else if (!strcmp(argv[a], "--verbose")) { verbose = 1; }
+        else if (!strcmp(argv[a], "--independent")) { independent = 1; }
         else if (!strcmp(argv[a], "--seed") && a + 1 < argc) {
             seed = strtoull(argv[++a], NULL, 0);
         }
     }
 
-    printf("MANIAC: %d corpora, %d seeds x %d steps x {chunk 1,3,7,0}...\n",
-           MANIAC_CORPORA_N, seeds, steps);
+    printf("MANIAC %s: %d corpora, %d seeds x %d steps x {chunk 1,3,7,0}...\n",
+           independent ? "independent" : "replay", MANIAC_CORPORA_N, seeds, steps);
 
     int total_walks = 0;
     int total_errors = 0;
@@ -323,26 +351,35 @@ int main(int argc, char** argv) {
                  un_before = draws_uniform;
 
         for (int s = 0; s < seeds; s++) {
+            maniac_semantics_t reference; memset(&reference,0,sizeof(reference));
             for (int c = 0; c < NCHUNKS; c++) {
                 rng_state = seed
                     ^ ((uint64_t)ci * 0x94D049BB133111EBULL)
-                    ^ ((uint64_t)s  * 0x9E3779B97F4A7C15ULL)
-                    ^ ((uint64_t)c  * 0xBF58476D1CE4E5B9ULL);
+                    ^ ((uint64_t)s  * 0x9E3779B97F4A7C15ULL);
+                if (independent) rng_state ^= (uint64_t)c * UINT64_C(0xBF58476D1CE4E5B9);
                 if (rng_state == 0) rng_state = 1;
 
                 error_hits = 0;
                 unexpected_errors = 0;
 
+                maniac_semantics_t observed; memset(&observed,0,sizeof(observed));
                 int r = walk(corpus->alphabet, corpus->n_syms,
                              corpus->edges, rows,
                              corpus->edges2, corpus->n_edges2,
-                             steps, chunk_sizes[c]);
+                             steps, chunk_sizes[c], &observed);
                 if (r < 0) {
                     fprintf(stderr,
                             "FAIL: corpus=%s seed=%d chunk=%zu "
                             "walk returned %d (last code=%d)\n",
                             corpus->label, s, chunk_sizes[c], r, last_error_code);
                     return 1;
+                }
+                if(c==0) reference=observed;
+                else if(!independent && (reference.order!=observed.order ||
+                    memcmp(reference.counts,observed.counts,sizeof(reference.counts)))) {
+                    fprintf(stderr,"FAIL: semantic trace changed: corpus=%s seed=%d chunk=%zu\n",
+                        corpus->label,s,chunk_sizes[c]);
+                    free(rows); return 1;
                 }
                 total_walks++;
                 corpus_walks++;

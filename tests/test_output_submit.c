@@ -258,6 +258,60 @@ static void compressed(unsigned version,size_t wire_cap) {
     check(telnetty_compression_cleanup(c)==0,"cleanup idempotent");
     telnetty_destroy(c);
 }
+/* Decode even before FINISH: a drained batch must be visible now, not
+ * hidden in zlib until the next send. Exercise tiny wire credit, protocol
+ * barriers, ring wrapping and a single prompt after a burst. */
+static size_t batch(unsigned limit,size_t wire_cap,unsigned version) {
+    telnetty_context_t* c=telnetty_create_compact(NULL,NULL,1,1);
+    check(c&&telnetty_output_enable(c,wire_cap,1)==0&&
+        telnetty_output_flow_configure(c,8,wire_cap-8,1,NULL,NULL)==0&&
+        telnetty_output_submit_enable(c,NULL,1001,64,NULL,NULL)==0,"batch setup");
+    check(telnetty_output_submit_batch(c,0)<0&&telnetty_output_submit_batch(c,65)<0&&
+        telnetty_output_submit_batch(c,limit)==0,"batch limit");
+    check((version==2?telnetty_enable_mccp2(c,6):telnetty_accept_mccp3(c,6))==0,"batch enable");
+    negotiate(c,version,true);
+    actual.n=expected.n=0;
+    drain(c,&actual,1);
+    check(actual.n==8,"batch activation");
+    const uint8_t text[]="Space eagle soars! ";
+    const uint8_t nop[]={255,TELNETTY_NOP};
+    for(unsigned i=0;i<10;++i) {
+        for(unsigned j=0;j<12;++j) {
+            check(telnetty_output_submit(c,text,sizeof(text)-1).status==TELNETTY_OUTPUT_OK,"batch data");
+            add_frame(&expected,text,sizeof(text)-1,false,0);
+            if(j==5) {
+                check(telnetty_send_command(c,TELNETTY_NOP)==0,"batch protocol boundary");
+                add(&expected,nop,sizeof(nop));
+            }
+            if(j==8) {
+                check(telnetty_output_submit_sb(c,201,text,3,TELNETTY_OUTPUT_APPLICATION).status==TELNETTY_OUTPUT_OK,"batch SB boundary");
+                add_frame(&expected,text,3,true,201);
+            }
+        }
+        check(telnetty_output_submit_batch(c,limit)<0,"busy batch policy unchanged");
+        drain(c,&actual,1);
+        check(!c->out_submit->batch_count&&!c->out_submit->record_started,"no hidden batch");
+    }
+    check(telnetty_output_submit(c,text,3).status==TELNETTY_OUTPUT_OK,"single prompt");
+    add_frame(&expected,text,3,false,0); drain(c,&actual,1);
+    bytes_t* decoded=(bytes_t*)malloc(sizeof(*decoded));
+    check(decoded!=NULL,"batch scratch");
+    z_stream z; memset(&z,0,sizeof(z));
+    check(inflateInit(&z)==Z_OK,"batch inflate");
+    z.next_in=actual.data+8; z.avail_in=(uInt)(actual.n-8);
+    z.next_out=decoded->data; z.avail_out=(uInt)sizeof(decoded->data);
+    int rc=inflate(&z,Z_SYNC_FLUSH);
+    check(rc==Z_OK&&!z.avail_in&&z.total_out==expected.n&&
+        !memcmp(decoded->data,expected.data,expected.n),"batch visible before finish");
+    inflateEnd(&z);
+    size_t bytes=actual.n;
+    check(telnetty_compression_submit_finish(c).status==TELNETTY_OUTPUT_OK,"batch finish");
+    drain(c,&actual,1);
+    check(inflate_one(actual.data+8,actual.n-8,decoded)==actual.n-8&&
+        decoded->n==expected.n&&!memcmp(decoded->data,expected.data,expected.n),"batch full stream");
+    free(decoded); telnetty_destroy(c);
+    return bytes;
+}
 static void finish_pressure(void) {
     telnetty_context_t* c=telnetty_create_compact(NULL,NULL,1,1);
     check(c&&telnetty_output_enable(c,16,1)==0&&
@@ -346,6 +400,8 @@ int main(void) {
 #ifdef TELNETTY_HAVE_ZLIB
     compressed(2,16); compressed(3,17); compressed(2,67); compressed(3,127);
     finish_pressure(); wrap_and_partial_oom();
+    check(batch(8,67,2)<batch(1,67,2),"batch reduces wire bytes");
+    (void)batch(8,16,2); (void)batch(2,17,3);
 #else
     (void)compression_alloc;
 #endif

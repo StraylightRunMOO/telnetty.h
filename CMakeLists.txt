@@ -38,6 +38,7 @@ set(TELNETTY_HEADERS
     include/telnetty_options.h
     include/telnetty_mud.h
     include/telnetty_terminal.h
+    include/telnetty_fingerprint.h
     include/telnetty_pacing.h
     include/telnetty_compression.h
     include/telnetty_mcp.h
@@ -167,7 +168,7 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
 
-    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended test_capability_readiness test_terminal_drain test_output_flow test_progress_receive test_pacing test_compression_flow test_output_submit)
+    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended test_capability_readiness test_terminal_drain test_output_flow test_progress_receive test_pacing test_compression_flow test_output_submit test_fingerprint)
         telnetty_program(${test} tests/${test}.c)
         add_test(NAME ${test} COMMAND ${test})
     endforeach()
@@ -226,7 +227,7 @@ if(BUILD_TESTS)
             "#define TELNETTY_MCP_IMPLEMENTATION\n"
             "#include \"telnetty_core.h\"\n#include \"telnetty_events.h\"\n"
             "#include \"telnetty_buffer.h\"\n#include \"telnetty_options.h\"\n"
-            "#include \"telnetty_mud.h\"\n#include \"telnetty_terminal.h\"\n#include \"telnetty_pacing.h\"\n#include \"telnetty_compression.h\"\n"
+            "#include \"telnetty_mud.h\"\n#include \"telnetty_terminal.h\"\n#include \"telnetty_fingerprint.h\"\n#include \"telnetty_pacing.h\"\n#include \"telnetty_compression.h\"\n"
             "#include \"telnetty_color.h\"\n#include \"telnetty_mcp.h\"\n"
             "int main(void) {\n"
             "    telnetty_context_t* ctx = telnetty_create(0, 0);\n"
