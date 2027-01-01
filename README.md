@@ -375,6 +375,121 @@ fixed output scratch, and generous identical base budgets. DATA timing
 uses 1 KiB runs with an observable callback checksum. Five trials; no
 real sockets or scheduler, and no claim of link throughput.
 
+### Optional negotiation pacing (experimental)
+
+`telnetty_pacing.h` is an independent C99, header-only scheduling policy
+with no Telnetty core dependency, no allocations, no floating point or
+libm, and no implicit activation. It does not send frames, implement
+a transport, or maintain a second request ledger. The caller owns the
+ordered intent queue, current unsettled directions, deadlines and
+scheduler. The four explicitly selected policies are eager, fixed
+window, AIMD, and a Hawkes-inspired assisted AIMD window.
+
+```c
+telnetty_pacer_t pacer;
+const telnetty_pace_config_t config = {
+    TELNETTY_PACE_FIXED, 4, 16, 16, 4, 12
+};
+if (telnetty_pacer_init(&pacer, &config, now_ms) < 0) {
+    /* invalid configuration */
+}
+/* Each owner-thread wake:
+ * 1. Observe completed directions and other control events once, along
+ *    with LOCAL pressure (e.g. saturated read quantum, output backlog).
+ * 2. Compute actual outstanding count and hard additional slots from
+ *    your pending intents, reply credits and output admission.
+ * 3. Ask the policy for a budget:
+ *
+ * telnetty_pacer_observe(&pacer, now_ms, completed, other_control, pressure);
+ * telnetty_pace_decision_t d = telnetty_pacer_budget(
+ *     &pacer, now_ms, outstanding, hard_slots, urgent);
+ *
+ * 4. Send up to d.count highest-priority intents; verify every send
+ *    succeeded, and update your actual outstanding count.
+ * telnetty_pacer_sent(&pacer, now_ms, successful_dispatches);
+ *
+ * 5. Recompute after sending if pending intents remain; schedule
+ *    d.retry_at_ms if d.timed_retry is true. Otherwise wait on a
+ *    relevant settlement, deadline or hard-credit change.
+ */
+```
+
+A hard slot is an initiator the caller is willing and able to queue, not a
+raw byte count; a filtered writer can still reject the actual frame.
+Do not treat `telnetty_receive_reply_credit` as the total outstanding
+count: uncredited WANT states can exist. Urgent can bypass the predictive
+soft holdoff near a required capability deadline, never the current
+base window, max window, or real available slots. The caller must have
+its own readiness fallback for silent peers; this policy cannot make a
+blocked transport or remote client progress.
+
+For the Hawkes variant, a completed reply contributes 1/4 weighted
+event and other control events contribute one. The excitation decays
+with an exponential kernel using Q16 arithmetic, a power-of-two
+half-life (1..1024 ms), and precomputed multipliers. It is a
+**Hawkes-inspired heuristic**, not a statistically fitted point process
+or a forecast of exact future bytes. Above threshold it reduces the
+effective window and defers until a periodic recheck or the configured
+bounded holdoff permits one send, if the effective window has room.
+AIMD responds only to observed local pressure, cuts at most once
+per half-life, and increments after a quiet completed window. No model
+can spend credit it does not have or predict a peer's response with
+certainty.
+
+#### Initial evaluation
+
+```sh
+cc -std=c99 -O3 -march=native -Wall -Wextra -Wpedantic -Werror \
+   -Iinclude benchmarks/bench_negotiation_pacing.c -o bench_pacing
+./bench_pacing
+```
+
+The harness uses the real parser, Q-method, stable output drains and
+strict reply-credit admission, with a deterministic **synthetic** virtual
+transport. Sixteen option requests, first four prioritized, 31 paired
+jitter seeds per workload, per-ms RX/TX service limits, background SB
+traffic and configurable delayed follow-up SB frames. The controller
+sees local saturation/parsed events, never the simulator's hidden
+waiting receive FIFO. No actual client traces or sockets. The first-four
+Q-method settlement time is only a readiness proxy (not full
+TTYPE/MTTS/CHARSET payload readiness). Rate failures retire the stream;
+medians for timings are over completed runs, peak queues over all runs.
+
+Initial results on GCC 14.2, Xeon Platinum 8573C, native -O3:
+
+| Workload | Policy | First 4 (ms) | All 16 (ms) | Peak waiting RX (bytes) |
+|---|---|---:|---:|---:|
+| Quiet | Eager | 16 | 16 | 15 |
+| Quiet | Fixed 4 | 16 | 59 | 6 |
+| Quiet | AIMD / Hawkes | 16 | 53 | 6 |
+| Clustered | Eager | 27 | 41 | 1290 |
+| Clustered | Fixed 4 | 23 | 88 | 204 |
+| Clustered | AIMD | 23 | 124 | 201 |
+| Clustered | Hawkes | 23 | 160 | 174 |
+| Busy attach | Eager | 37 | 59 | 1648 |
+| Busy attach | Fixed 4 | 30 | 99 | 415 |
+| Busy attach | AIMD | 52 | 197 | 230 |
+| Busy attach | Hawkes | 70 | 236 | 230 |
+| High RTT | Eager | 94 | 96 | 122 |
+| High RTT | Fixed 4 | 94 | 359 | 74 |
+| High RTT | AIMD / Hawkes | 94 | 356 | 74 |
+
+The rate-tight workload failed 31/31 times for every policy because
+follow-up SB traffic exceeds the ordinary IAC budget on these time
+scales. No policy should claim the reply-credit exemptions cover SB.
+Sensitivity checks (threshold/half-life/holdoff of 8/8/4, 4/16/12,
+2/32/16) showed no convincing general gain over a fixed window.
+Per simulated observation+decision median costs on the above host:
+eager 5.20 ns, fixed 4.69 ns, AIMD 5.44 ns, Hawkes 9.21 ns; 56-byte
+caller-owned state. This is a microbenchmark, not event-loop latency.
+
+Recommendation: **start with fixed-window priority scheduling** for
+congested attachment; eager can be beneficial on quiet or high RTT
+connections. Keep AIMD and Hawkes explicit experimental choices,
+not defaults. Receive-budget-aware admission for predicted follow-up
+traffic is a separate hypothesis. Validate all of these against real
+client traces before choosing production defaults.
+
 ### Flow microbenchmark
 
 ```sh
