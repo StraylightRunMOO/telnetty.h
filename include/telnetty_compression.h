@@ -354,13 +354,20 @@ typedef struct {
  * telnetty_destroy() frees them.
  *
  * @param ctx TELNETTY context
- * @return 0 on success, -1 on failure
+ * @return 0 on success, -1 on failure. In logical mode 0 means the
+ * finish barrier was accepted (pump and drain before closing).
  */
 static TELNETTY_UNUSED int telnetty_compression_cleanup(telnetty_context_t* ctx);
 /* Finish outbound MCCP only, atomically in drain mode. On WOULD_BLOCK
  * drain and retry; stream and queue unchanged. needed is protocol credit.
- * No input/negotiation state changes. Single serialized context owner. */
+ * No input/negotiation state changes. Single serialized context owner.
+ * INVALID in logical mode; use telnetty_compression_submit_finish. */
 static TELNETTY_UNUSED telnetty_output_result_t telnetty_compression_finish_output(telnetty_context_t* ctx);
+/* Logical mode only: atomically enqueue a finish barrier, idempotently.
+ * OK accepts the barrier (not yet on wire). Later submissions are plain
+ * and cannot overtake it. WOULD_BLOCK reports logical protocol credit.
+ * Pump and drain all records before closing the transport. */
+static TELNETTY_UNUSED telnetty_submit_result_t telnetty_compression_submit_finish(telnetty_context_t* ctx);
 /* Opt in to keeping a second synchronized compressor for faster small
  * frames. Requires drain mode. Allocates lazily, disabling frees it.
  * One owner thread; no callbacks. 0 success, -1 invalid/failed. */
@@ -811,8 +818,27 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp2_frame(
 }
 #endif
 
+#ifdef TELNETTY_HAVE_ZLIB
+static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
+    telnetty_context_t*, uint8_t, uint8_t, const uint8_t*, size_t, bool,
+    uint8_t*, size_t, size_t*, size_t*, bool*);
+#endif
+
 static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnetty_mccp2_data_t* d) {
-    if (!ctx || !d || d->compressing) return;
+    if (!ctx || !d) return;
+#ifdef TELNETTY_HAVE_ZLIB
+    if (ctx->out_submit) {
+        telnetty_submit_result_t r = telnetty__submit_transition(ctx,TELNETTY__SUBMIT_START,
+            TELNETTY_TELOPT_MCCP2,telnetty__mccp_submit_step);
+        if (r.status != TELNETTY_OUTPUT_OK) {
+            ctx->out_failed = true;
+            telnetty__flow_refresh(ctx);
+            telnetty_report_error(ctx,TELNETTY_ERR_COMPRESSION,"MCCP2 logical start admission failed");
+        } else d->enabled = true;
+        return;
+    }
+#endif
+    if (d->compressing) return;
     if (ctx->out_hook || telnetty_mccp2_init(ctx, d, d->level) != 0) {
         ctx->out_failed = true;
         telnetty__flow_refresh(ctx);
@@ -843,6 +869,15 @@ static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnet
 static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp2_finish(
     telnetty_context_t* ctx, telnetty_mccp2_data_t* d) {
     telnetty_output_result_t r = {TELNETTY_OUTPUT_OK,0,0};
+#ifdef TELNETTY_HAVE_ZLIB
+    if (ctx->out_submit) {
+        telnetty_submit_result_t sr = telnetty__submit_transition(ctx,TELNETTY__SUBMIT_FINISH,
+            TELNETTY_TELOPT_MCCP2,telnetty__mccp_submit_step);
+        r.status = sr.status;
+        r.needed = sr.needed;
+        return r;
+    }
+#endif
     if (!d || !d->compressing) return r;
 #ifdef TELNETTY_HAVE_ZLIB
     size_t encoded = 0;
@@ -1182,8 +1217,102 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp3_frame(
 }
 #endif
 
+#ifdef TELNETTY_HAVE_ZLIB
+/* The logical FIFO owns all input through the final sync flush. Deflate
+ * writes directly into previously reserved wire producer space; no stream
+ * copies, no replay, and no borrowed pointer retained across a pump. */
+static TELNETTY_UNUSED telnetty_output_status_t telnetty__mccp_submit_step(
+    telnetty_context_t* ctx, uint8_t action, uint8_t codec,
+    const uint8_t* src, size_t n, bool final,
+    uint8_t* dst, size_t room, size_t* consumed, size_t* produced, bool* done) {
+    void** stream;
+    bool* compressing;
+    int level;
+    size_t *compressed, *uncompressed;
+    double* ratio;
+    int (*hook)(telnetty_context_t*, const uint8_t*, size_t);
+    telnetty__frame_hook_t frame;
+    *consumed = 0; *produced = 0; *done = false;
+    if (codec == TELNETTY_TELOPT_MCCP2) {
+        telnetty_mccp2_data_t* d = telnetty__mccp2_of(ctx);
+        if (!d) return TELNETTY_OUTPUT_FATAL;
+        stream = &d->zlib_stream; compressing = &d->compressing; level = d->level;
+        compressed = &d->compressed_bytes; uncompressed = &d->uncompressed_bytes;
+        ratio = &d->compression_ratio; hook = telnetty_mccp2_out_hook; frame = telnetty__mccp2_frame;
+    } else if (codec == TELNETTY_TELOPT_MCCP3) {
+        telnetty_mccp3_data_t* d = telnetty__mccp3_of(ctx);
+        if (!d) return TELNETTY_OUTPUT_FATAL;
+        stream = &d->zlib_stream; compressing = &d->compressing; level = d->level;
+        compressed = &d->compressed_bytes; uncompressed = &d->uncompressed_bytes;
+        ratio = &d->compression_ratio; hook = telnetty__mccp3_out_hook; frame = telnetty__mccp3_frame;
+    } else return TELNETTY_OUTPUT_FATAL;
+    if (action == TELNETTY__SUBMIT_START) {
+        if (*stream || *compressing || ctx->out_hook || room < 5u)
+            return TELNETTY_OUTPUT_FATAL;
+        z_stream* z = (z_stream*)TELNETTY_COMPRESSION_MALLOC(sizeof(*z));
+        if (!z) return TELNETTY_OUTPUT_NO_MEMORY;
+        memset(z,0,sizeof(*z));
+        int rc = deflateInit(z,level > 0 ? level : TELNETTY_COMPRESSION_LEVEL);
+        if (rc != Z_OK) {
+            TELNETTY_COMPRESSION_FREE(z);
+            return rc == Z_MEM_ERROR ? TELNETTY_OUTPUT_NO_MEMORY : TELNETTY_OUTPUT_FATAL;
+        }
+        const uint8_t marker[] = {TELNETTY_IAC,TELNETTY_SB,codec,TELNETTY_IAC,TELNETTY_SE};
+        memcpy(dst,marker,sizeof(marker));
+        *stream = z; *compressing = true;
+        ctx->out_hook = hook; ctx->out_frame_hook = frame;
+        *produced = sizeof(marker); *done = true;
+        return TELNETTY_OUTPUT_OK;
+    }
+    if (!*stream || !*compressing || ctx->out_hook != hook ||
+        (action != TELNETTY__SUBMIT_BYTES && action != TELNETTY__SUBMIT_FINISH) ||
+        n > UINT_MAX || !room) return TELNETTY_OUTPUT_FATAL;
+    z_stream* z = (z_stream*)*stream;
+    if (room > UINT_MAX) room = UINT_MAX;
+    int flush = action == TELNETTY__SUBMIT_FINISH ? Z_FINISH :
+        (final ? Z_SYNC_FLUSH : Z_NO_FLUSH);
+    z->next_in = (Bytef*)src; z->avail_in = (uInt)n;
+    z->next_out = dst; z->avail_out = (uInt)room;
+    int rc = deflate(z,flush);
+    *consumed = n - z->avail_in;
+    *produced = room - z->avail_out;
+    bool complete = !z->avail_in && z->avail_out != 0;
+    /* Do not retain ring or reallocatable producer pointers between calls. */
+    z->next_in = NULL; z->avail_in = 0;
+    z->next_out = NULL; z->avail_out = 0;
+    if (rc != Z_OK && rc != Z_STREAM_END &&
+        !(rc == Z_BUF_ERROR && complete && !*consumed && !*produced && flush != Z_FINISH))
+        return TELNETTY_OUTPUT_FATAL;
+    if (rc == Z_STREAM_END && flush != Z_FINISH) return TELNETTY_OUTPUT_FATAL;
+    *uncompressed += *consumed; *compressed += *produced;
+    telnetty__compression_ratio(*compressed,*uncompressed,ratio);
+    if (flush == Z_FINISH) {
+        if (rc == Z_STREAM_END) {
+            telnetty__deflate_free(stream);
+            *compressing = false;
+            ctx->out_hook = NULL; ctx->out_frame_hook = NULL;
+            *done = true;
+        }
+    } else *done = final && complete;
+    return TELNETTY_OUTPUT_OK;
+}
+#endif
+
 static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telnetty_mccp3_data_t* d) {
-    if (!ctx || !d || d->compressing) return;
+    if (!ctx || !d) return;
+#ifdef TELNETTY_HAVE_ZLIB
+    if (ctx->out_submit) {
+        telnetty_submit_result_t r = telnetty__submit_transition(ctx,TELNETTY__SUBMIT_START,
+            TELNETTY_TELOPT_MCCP3,telnetty__mccp_submit_step);
+        if (r.status != TELNETTY_OUTPUT_OK) {
+            ctx->out_failed = true;
+            telnetty__flow_refresh(ctx);
+            telnetty_report_error(ctx,TELNETTY_ERR_COMPRESSION,"MCCP3 logical start admission failed");
+        } else d->enabled = true;
+        return;
+    }
+#endif
+    if (d->compressing) return;
     if (ctx->out_hook) {
         ctx->out_failed = true;
         telnetty__flow_refresh(ctx);
@@ -1218,6 +1347,15 @@ static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telne
 static TELNETTY_UNUSED telnetty_output_result_t telnetty__mccp3_finish(
     telnetty_context_t* ctx, telnetty_mccp3_data_t* d) {
     telnetty_output_result_t r = {TELNETTY_OUTPUT_OK,0,0};
+#ifdef TELNETTY_HAVE_ZLIB
+    if (ctx->out_submit) {
+        telnetty_submit_result_t sr = telnetty__submit_transition(ctx,TELNETTY__SUBMIT_FINISH,
+            TELNETTY_TELOPT_MCCP3,telnetty__mccp_submit_step);
+        r.status = sr.status;
+        r.needed = sr.needed;
+        return r;
+    }
+#endif
     if (!d || !d->compressing) return r;
 #ifdef TELNETTY_HAVE_ZLIB
     size_t encoded = 0;
@@ -1419,7 +1557,8 @@ static TELNETTY_UNUSED int telnetty_disable_mccp3(telnetty_context_t* ctx) {
     telnetty_option_t* opt = ctx->options[TELNETTY_TELOPT_MCCP3];
     telnetty_mccp3_data_t* d = telnetty__mccp3_of(ctx);
     int rc = 0;
-    if ((d && d->compressing) || (opt && opt->him == TELNETTY_Q_YES)) {
+    if ((ctx->out_submit && ctx->out_submit->tail_codec == TELNETTY_TELOPT_MCCP3) ||
+        (!ctx->out_submit && d && d->compressing) || (opt && opt->him == TELNETTY_Q_YES)) {
         /* Client: DONT goes inside our stream, then Z_FINISH ends it. */
         rc = telnetty_send_option(ctx, TELNETTY_DONT, TELNETTY_TELOPT_MCCP3);
         if (rc < 0) return rc;
@@ -1536,7 +1675,7 @@ static TELNETTY_UNUSED int telnetty_compression_init(telnetty_context_t* ctx) {
 }
 
 static TELNETTY_UNUSED int telnetty_compression_set_mirror(telnetty_context_t* ctx, bool enabled) {
-    if (!ctx || !ctx->out_drain || ctx->out_failed) return -1;
+    if (!ctx || !ctx->out_drain || ctx->out_submit || ctx->out_failed) return -1;
 #ifndef TELNETTY_HAVE_ZLIB
     (void)enabled;
     return -1;
@@ -1556,13 +1695,29 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_compression_finish_outp
     telnetty_output_result_t r = {TELNETTY_OUTPUT_INVALID,0,0};
     if (!ctx) return r;
     if (ctx->out_failed) { r.status = TELNETTY_OUTPUT_FATAL; return r; }
+    if (ctx->out_submit) return r;
     telnetty_mccp2_data_t* d2 = telnetty__mccp2_of(ctx);
     if (d2 && d2->compressing) return telnetty__mccp2_finish(ctx,d2);
     return telnetty__mccp3_finish(ctx,telnetty__mccp3_of(ctx));
 }
 
+static TELNETTY_UNUSED telnetty_submit_result_t telnetty_compression_submit_finish(telnetty_context_t* ctx) {
+    telnetty_submit_result_t r = {TELNETTY_OUTPUT_INVALID,0,0,0};
+    if (!ctx || !ctx->out_submit) return r;
+    if (ctx->out_failed) { r.status = TELNETTY_OUTPUT_FATAL; return r; }
+    if (!ctx->out_submit->tail_codec) { r.status = TELNETTY_OUTPUT_OK; return r; }
+#ifdef TELNETTY_HAVE_ZLIB
+    return telnetty__submit_transition(ctx,TELNETTY__SUBMIT_FINISH,
+        ctx->out_submit->tail_codec,telnetty__mccp_submit_step);
+#else
+    return r;
+#endif
+}
+
 static TELNETTY_UNUSED int telnetty_compression_cleanup(telnetty_context_t* ctx) {
-    if (telnetty_compression_finish_output(ctx).status != TELNETTY_OUTPUT_OK) return -1;
+    if (ctx && ctx->out_submit) {
+        if (telnetty_compression_submit_finish(ctx).status != TELNETTY_OUTPUT_OK) return -1;
+    } else if (telnetty_compression_finish_output(ctx).status != TELNETTY_OUTPUT_OK) return -1;
 
     telnetty_mccp2_data_t* d2 = telnetty__mccp2_of(ctx);
     if (d2) {

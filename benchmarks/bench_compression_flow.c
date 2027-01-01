@@ -21,9 +21,10 @@ static double seconds(void) {
     struct timespec t; require(clock_gettime(CLOCK_MONOTONIC,&t)==0);
     return (double)t.tv_sec+(double)t.tv_nsec*1e-9;
 }
-static size_t drain(telnetty_context_t* c,bool bounded) {
+static size_t drain(telnetty_context_t* c,unsigned mode) {
+    if(mode==3) require(telnetty_output_pump(c).status==TELNETTY_OUTPUT_OK);
     size_t n=telnetty_output_pending(c);
-    if(bounded) {
+    if(mode) {
         telnetty_output_view_t v;
         int rc=telnetty_output_acquire(c,&v); require(rc>=0);
         if(rc) require(v.length==n && telnetty_output_consume(c,&v,n)==0);
@@ -45,24 +46,26 @@ static double run(size_t len,unsigned mode,size_t count,size_t* wire) {
     if(mode) {
         require(telnetty_output_enable(c,32768,16384)==0);
         require(telnetty_output_flow_configure(c,4096,28000,8192,NULL,NULL)==0);
-        require(telnetty_compression_set_mirror(c,mode==2)==0);
+        if(mode==3) require(telnetty_output_submit_enable(c,NULL,32768,4096,NULL,NULL)==0);
+        else require(telnetty_compression_set_mirror(c,mode==2)==0);
     }
     require(telnetty_enable_mccp2(c,6)==0);
     const uint8_t accept[]={255,253,86};
     require(telnetty_process(c,accept,sizeof(accept))==(int)sizeof(accept));
-    (void)drain(c,mode!=0);
+    (void)drain(c,mode);
     for(size_t i=0;i<FRAMES;++i) {
         require(telnetty_send(c,corpus[i],len)>=0);
-        (void)drain(c,mode!=0);
+        (void)drain(c,mode);
     }
     *wire=0;
     double start=seconds();
     for(size_t i=0;i<count;++i) {
         require(telnetty_send(c,corpus[i%FRAMES],len)>=0);
-        *wire+=drain(c,mode!=0);
+        *wire+=drain(c,mode);
     }
     double elapsed=seconds()-start;
     require(telnetty_compression_cleanup(c)==0);
+    (void)drain(c,mode);
     telnetty_destroy(c);
     return elapsed*1e9/(double)count;
 }
@@ -73,20 +76,25 @@ static int cmp(const void* a,const void* b) {
 int main(void) {
     const size_t sizes[]={64,512,4096};
     const char* patterns[]={"text","random","IAC-heavy"};
-    const char* modes[]={"legacy","copy","mirror"};
+    const char* modes[]={"legacy","copy","mirror","resume"};
     printf("zlib %s; median of %d runs; level 6\n",zlibVersion(),TRIALS);
     puts("payload pattern mode ns/frame MiB/s wire/input");
     for(size_t k=0;k<sizeof(sizes)/sizeof(sizes[0]);++k) {
         size_t n=sizes[k],count=n==4096?750:3000;
         for(unsigned p=0;p<3;++p) {
             fill(n,p);
-            for(unsigned m=0;m<3;++m) {
-                double times[TRIALS]; size_t wire=0;
-                for(unsigned t=0;t<TRIALS;++t) times[t]=run(n,m,count,&wire);
-                qsort(times,TRIALS,sizeof(times[0]),cmp);
-                double ns=times[TRIALS/2];
+            double times[4][TRIALS]; size_t wire[4]={0,0,0,0};
+            for(unsigned t=0;t<TRIALS;++t) {
+                for(unsigned j=0;j<4;++j) {
+                    unsigned m=(j+t)%4;
+                    times[m][t]=run(n,m,count,&wire[m]);
+                }
+            }
+            for(unsigned m=0;m<4;++m) {
+                qsort(times[m],TRIALS,sizeof(times[m][0]),cmp);
+                double ns=times[m][TRIALS/2];
                 printf("%zu %s %s %.0f %.2f %.4f\n",n,patterns[p],modes[m],ns,
-                    (double)n*1e9/(ns*1048576.0),(double)wire/((double)n*(double)count));
+                    (double)n*1e9/(ns*1048576.0),(double)wire[m]/((double)n*(double)count));
                 fflush(stdout);
             }
         }

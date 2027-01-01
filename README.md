@@ -279,8 +279,9 @@ yield, mutate the context or destroy it. Cancel an abandoned waiter with
 before destroying the context. No callback runs merely because a
 context is destroyed. Callback storage remains caller-owned.
 
-**Filtered output:** MCCP2/3 now use transactional frame admission in
-drain mode (also in the typed send APIs). The entire TELNET frame, including
+**Transactional filtered output:** unless logical submission is enabled,
+MCCP2/3 use transactional frame admission in drain mode (also in the typed
+send APIs). The entire TELNET frame, including
 escaped IACs and SB framing, is compressed with one sync flush. An accepted
 frame consumes its actual compressed wire bytes; a rejected trial does not
 advance the live compressor, alter stats, expose speculative bytes, or
@@ -317,34 +318,149 @@ queue their marker/trailer remains terminal. Size the reserve for negotiation
 bursts and trailers; it is not permission to replay a partially parsed read.
 Neither copy mode nor mirror mode makes compressed queues allocation-free.
 
+### Resumable logical output (recommended for coroutine transports)
+
+The alternative to transactional wire admission is to accept an entire
+logical TELNET record into an owned, bounded FIFO first, then pump it
+through one persistent compressor as wire credit becomes available. It
+requires neither a compressor clone nor a mirror. A frame can be larger
+than the wire application cap; only the logical cap limits admission.
+The logical and wire queues are separately bounded and have independently
+reserved protocol headroom. Both retain a single FIFO; already accepted
+application records cannot be overtaken by protocol replies.
+
+Opt in once, **before negotiation or any outbound filter**, after drain and
+wire flow setup. For example:
+
+```c
+/* Set up a 64 KiB wire queue (4 KiB protocol reserve). */
+if (telnetty_output_enable(ctx, 65536, 4096) < 0 ||
+    telnetty_output_flow_configure(ctx, 4096, 49152, 16384,
+                                  on_flow_event, scheduler_data) < 0 ||
+    telnetty_output_submit_enable(ctx, NULL, 16384, 2048,
+                                  on_submit_event, scheduler_data) < 0) {
+    /* Configuration/allocation failure. Retire context. */
+}
+```
+
+The fourth argument is reserved **logical queue bytes**, not wire bytes.
+The ring charges eight bytes of record metadata plus the escaped TELNET
+payload (including SB framing). A three-byte Q-method command costs 11
+logical bytes. The minimum logical reserve is 19 bytes (one command and
+one transition record); choose more for realistic bursts. Both the wire
+application capacity and wire protocol reserve must be at least eight
+bytes, so zlib always has room to make flush progress after draining.
+Pass an exclusive writable array of capacity bytes instead of NULL to
+borrow caller storage through destroy. Dynamic mode allocates one ring
+at configuration; fixed wire plus borrowed logical storage means no
+payload allocation during pumping. Negotiation and zlib initialization
+still allocate. The wire arrays may retain capacity up to 2x the aggregate
+wire cap, plus initial preexisting capacity; the logical ring adds
+exactly its configured capacity and a small descriptor.
+
+**Producer:**
+
+```c
+telnetty_submit_result_t r = telnetty_output_submit(ctx, data, length);
+if (r.status == TELNETTY_OUTPUT_WOULD_BLOCK) {
+    int armed = telnetty_output_submit_arm(ctx, r.needed);
+    /* 1 = retry now; 0 = publish/park with latched wake; -1 = error. */
+}
+```
+
+OK means the caller's bytes have been copied/escaped into the logical
+FIFO; the producer may immediately release or reuse its source memory.
+WOULD_BLOCK leaves input, codec, and wire queue unchanged, and reports
+exact logical credit needed including record metadata. TOO_LARGE requires
+splitting or rejection. The pump retains the current record's entire
+reservation until its sync flush completes, even when some input has
+already been consumed by zlib. The logical callback has its own bits:
+SUBMIT_WORK (empty->nonempty: wake the writer), SUBMIT_WRITABLE (one-shot
+logical credit waiter), and SUBMIT_FAILED. As with wire flow callbacks,
+query/schedule only, no reentrancy, mutation, or yielding. Cancel an
+abandoned waiter with `telnetty_output_submit_cancel_wait`.
+
+**Writer:** on SUBMIT_WORK and after each positive wire consume, call
+`telnetty_output_pump(ctx)`, then acquire/transport/consume as before.
+Pump returns OK when the logical FIFO is empty; WOULD_BLOCK if the next
+step needs more wire credit; NO_MEMORY if reserving producer space or
+initializing a compressor failed; FATAL if the stream must be retired.
+Its wire_bytes field reports actual progress even on WOULD_BLOCK or
+NO_MEMORY: never resubmit accepted data or replay a pump. An allocation
+failure before a codec step leaves that step unchanged; previously
+produced bytes remain queued. Retry after draining or allocation pressure
+clears. Acquire and consume themselves still never pump or allocate.
+Drive the writer until **both** submit_pending and wire pending are zero.
+An accepted logical-only record also starts the stall timer. Pump advances
+already accepted records up to the hard class wire cap, irrespective of
+the wire admission high/low hysteresis. One serialized owner controls all
+calls; the detached lease remains immutable across a pump.
+
+Legacy integer send/option/SB helpers automatically use the logical FIFO
+in this mode. The original exact-wire typed APIs
+(`telnetty_output_send`, `telnetty_output_send_sb`,
+`telnetty_compression_finish_output`) deliberately return INVALID on an
+opted-in context, since silently changing wire-admission semantics or
+bypassing earlier accepted records would break their contract. Use
+`telnetty_output_submit_sb` for typed bulk SB and
+`telnetty_compression_submit_finish` for an outbound finish barrier.
+Mirrors and arbitrary custom output hooks are not supported in submit mode.
+
+**Ordered transitions:** START and FINISH are logical protocol records.
+START allocates the deflater before publishing the plain five-byte marker;
+FINISH resumes Z_FINISH as necessary before publishing any subsequent
+plain data. Negotiated and live pump state can differ while the queue is
+backlogged. A stop/restart can queue before either marker reaches the
+writer. `telnetty_compression_submit_finish` is idempotent: OK accepts the
+barrier, not a completed stream; later records are plain and cannot
+overtake it. `telnetty_compression_cleanup` in this mode also queues a
+finish barrier (and removes inbound compression); pump/drain before
+closing. Peer-triggered transitions that exhaust logical protocol reserve
+still fail terminally, since the input cannot be replayed. The receive
+transport must also retire on a negative parser result or output_failed.
+For negotiation pacing, use logical protocol credit (11 bytes per raw
+three-byte request) rather than wire credit. Protocol boundaries such as
+STARTTLS must be drained before switching the underlying transport.
+
+The pump currently flushes each logical record separately. No automatic
+flush coalescing or latency timer is introduced in this revision.
+
+### Compression benchmark
+
 The reproducible `benchmarks/bench_compression_flow.c` compares legacy,
-transactional copy, and transactional mirror with 64/512/4096-byte frames
-and plain text, random, and IAC-heavy corpora.
+transactional copy, transactional mirror and resumable logical admission
+with 64/512/4096-byte frames and text, random, and IAC-heavy corpora.
+Trial order rotates to mitigate host drift.
 
 Example (Xeon Platinum 8573C, GCC 14.2, zlib 1.3.1, C99
 `-O3 -march=native`, level 6, median of five streams, drain every frame;
 microseconds/frame, lower is better):
 
-| Input | Legacy | Copy | Mirror |
-|---|---:|---:|---:|
-| 64 B text | 2.19 | 52.20 | 4.15 |
-| 64 B IAC-heavy | 22.91 | 51.41 | 4.53 |
-| 512 B text | 4.79 | 54.13 | 7.84 |
-| 4096 B random | 501.91 | 155.13 | 219.46 |
-| 4096 B IAC-heavy | 1129.11 | 466.42 | 866.33 |
+| Input | Legacy | Copy | Mirror | Resume |
+|---|---:|---:|---:|---:|
+| 64 B text | 1.68 | 42.33 | 3.05 | 1.37 |
+| 64 B IAC-heavy | 14.78 | 31.80 | 2.47 | 1.28 |
+| 512 B text | 2.64 | 33.33 | 5.19 | 2.62 |
+| 512 B random | 58.00 | 73.77 | 76.61 | 42.70 |
+| 4096 B text | 13.17 | 44.56 | 26.67 | 13.31 |
+| 4096 B random | 399.46 | 144.95 | 226.46 | 113.83 |
+| 4096 B IAC-heavy | 1403.48 | 583.01 | 1001.94 | 492.58 |
 
-The legacy hook flushes each IAC run; transactional modes flush once per
-frame, explaining their wire-size and time advantages on binary payloads.
-For the 64 B IAC-heavy corpus the wire/input ratios were 2.125 (legacy)
-and 0.156 (copy/mirror). These are synthetic repeated corpora in a shared
-cloud environment, not socket throughput or realistic client traffic.
+The legacy hook flushes each IAC run; all three new modes flush once per
+logical record, explaining their wire-size and time advantages on binary
+payloads. For the 64 B IAC-heavy corpus the wire/input ratios were 2.125
+(legacy) and 0.156 (copy/mirror/resume). These are synthetic repeated
+corpora in a shared cloud environment with a simulated uncongested writer,
+not end-to-end socket throughput or representative client traffic. The
+resumable path is tested separately with tiny wire caps and one-byte
+acknowledgements; congestion throughput is not measured in this table.
 
 ### Writer progress deadline
 
 Opt-in drain mode can now enforce a transport-owned write-progress
 deadline using `telnetty_output_set_stall_timeout(ctx, ms)`. Zero disables
-it. Once there is pending wire output and a clock sample, the timer runs
-until the queue drains. Only positive acknowledgements via
+it. Once there is pending wire or accepted logical output and a clock sample,
+the timer runs until both queues drain. Only positive acknowledgements via
 `telnetty_output_consume` renew the deadline; enqueues, acquire, repeated
 zero-byte writes and stale acknowledgements do not.
 
@@ -728,7 +844,7 @@ telnetty_destroy(ctx);
 
 - **Server:** `telnetty_compression_auto_negotiate()` (or the individual enable calls) offers both. MCCP2 output is compressed inside `telnetty_send()` and every other helper. MCCP3 input is inflated inside `telnetty_process()`, including bytes that arrive in the same read as the client's start marker.
 - **Client:** `telnetty_accept_mccp2()` and `telnetty_accept_mccp3()` accept the server's offers. Inflating and compressing happen in the same places.
-- **Closing:** call `telnetty_compression_cleanup()` before your last flush. It ends outbound streams with `Z_FINISH` so the peer sees a clean end of stream. In drain mode, retry after draining if it returns -1 due to insufficient protocol credit; never send a plain suffix until the finish succeeds.
+- **Closing:** call `telnetty_compression_cleanup()` before your last flush. It ends outbound streams with `Z_FINISH` so the peer sees a clean end of stream. In transactional drain mode, retry after draining if it returns -1 due to insufficient protocol credit; never send a plain suffix until the finish succeeds. In logical mode it accepts an ordered finish barrier; pump and drain both queues before closing.
 - **Errors:** a corrupt inbound stream fires `EVENT_ERROR` with `TELNETTY_ERR_COMPRESSION`, and `telnetty_process()` returns `-1`. Garbage is never delivered as text.
 
 Write output only through Telnetty (`telnetty_send` and friends). A byte appended to the output buffer directly, after MCCP2 starts, corrupts the client's stream. Define `TELNETTY_DEBUG_OUT_HOOK` in a debug build to abort at the next write if that happens. It is a blunt instrument. It works.
