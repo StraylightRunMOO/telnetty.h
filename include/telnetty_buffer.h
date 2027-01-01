@@ -1003,6 +1003,7 @@ static TELNETTY_UNUSED telnetty_buffer_t* telnetty_buffer_create_ex(
             buffer->offset = 0;
             buffer->next = NULL;
             buffer->flags = TELNETTY_BUFFER_FLAG_DYNAMIC;
+            buffer->limit = 0;
             break;
     }
     
@@ -1028,6 +1029,7 @@ static TELNETTY_UNUSED telnetty_buffer_t* telnetty_buffer_create_reference(
     buffer->offset = 0;
     buffer->next = NULL;
     buffer->flags = flags | TELNETTY_BUFFER_FLAG_STATIC;
+    buffer->limit = 0;
     
     return buffer;
 }
@@ -1170,12 +1172,14 @@ static TELNETTY_UNUSED int telnetty_buffer_append_buffer(
     size_t offset,
     size_t length
 ) {
-    if (!dest || !src) return -1;
+    if (!dest || !src || offset > src->length) return -1;
     
     size_t available = src->length - offset;
     size_t to_append = (length == 0 || length > available) ? available : length;
     
     if (to_append == 0) return 0;
+    if (dest->flags & TELNETTY_BUFFER_FLAG_LIMITED)
+        return telnetty_buffer_append(dest, src->data + offset, to_append);
     
     /* Ensure destination has enough capacity */
     if (telnetty_buffer_ensure_capacity(dest, dest->length + to_append) != 0) {

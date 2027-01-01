@@ -339,6 +339,8 @@ static void test_mtts_three_cycle(void) {
         TELNETTY_IAC, TELNETTY_SE
     };
 
+    const uint8_t do_ttype[] = {TELNETTY_IAC, TELNETTY_DO, TELNETTY_TELOPT_TTYPE};
+    telnetty_process(ctx, do_ttype, sizeof(do_ttype));
     /* Clear out any negotiation bytes the enable_mtts call may have queued. */
     telnetty_buffer_reset(ctx->out_buffer);
 

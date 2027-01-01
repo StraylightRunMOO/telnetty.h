@@ -37,6 +37,9 @@ set(TELNETTY_HEADERS
     include/telnetty_buffer.h
     include/telnetty_options.h
     include/telnetty_mud.h
+    include/telnetty_terminal.h
+    include/telnetty_fingerprint.h
+    include/telnetty_pacing.h
     include/telnetty_compression.h
     include/telnetty_mcp.h
     include/telnetty_color.h
@@ -136,6 +139,9 @@ if(BUILD_EXAMPLES)
     endif()
 
     if(BUILD_SUSPENDERS_EXAMPLE)
+        if(WIN32)
+            message(FATAL_ERROR "server_suspenders is a POSIX example")
+        endif()
         find_package(Threads REQUIRED)
         find_path(_MEMENTO_INCLUDE memento.h HINTS ${MEMENTO_INCLUDE_DIR})
         find_path(_SUSPENDERS_INCLUDE suspenders.h HINTS ${SUSPENDERS_INCLUDE_DIR})
@@ -143,16 +149,19 @@ if(BUILD_EXAMPLES)
             message(FATAL_ERROR "BUILD_SUSPENDERS_EXAMPLE needs MEMENTO_INCLUDE_DIR and SUSPENDERS_INCLUDE_DIR")
         endif()
         add_executable(server_suspenders examples/server_suspenders.c)
-        set_property(TARGET server_suspenders PROPERTY C_STANDARD 11)
+        set_target_properties(server_suspenders PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+        target_compile_options(server_suspenders PRIVATE ${TELNETTY_WARNINGS})
         target_compile_definitions(server_suspenders PRIVATE _DEFAULT_SOURCE)
         target_include_directories(server_suspenders PRIVATE ${_MEMENTO_INCLUDE} ${_SUSPENDERS_INCLUDE})
         target_link_libraries(server_suspenders PRIVATE telnetty::telnetty Threads::Threads)
         if(PkgConfig_FOUND)
-            pkg_check_modules(LIBURING QUIET liburing)
+            pkg_check_modules(LIBURING QUIET IMPORTED_TARGET liburing)
             if(LIBURING_FOUND)
-                target_include_directories(server_suspenders PRIVATE ${LIBURING_INCLUDE_DIRS})
-                target_link_libraries(server_suspenders PRIVATE ${LIBURING_LIBRARIES})
+                target_link_libraries(server_suspenders PRIVATE PkgConfig::LIBURING)
             endif()
+        endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LIBURING_FOUND)
+            target_compile_definitions(server_suspenders PRIVATE SUSPENDERS_FORCE_POLL)
         endif()
         install(TARGETS server_suspenders RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}/examples)
     endif()
@@ -165,7 +174,7 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
 
-    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended)
+    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended test_capability_readiness test_terminal_drain test_output_flow test_progress_receive test_pacing test_compression_flow test_output_submit test_fingerprint)
         telnetty_program(${test} tests/${test}.c)
         add_test(NAME ${test} COMMAND ${test})
     endforeach()
@@ -199,6 +208,20 @@ if(BUILD_TESTS)
         endif()
     endif()
 
+    if(TARGET server_suspenders)
+        find_program(TELNETTY_PYTHON3 python3)
+        if(TELNETTY_PYTHON3)
+            set(_suspenders_args "")
+            if(NOT TELNETTY_WITH_ZLIB)
+                list(APPEND _suspenders_args --no-zlib)
+            endif()
+            add_test(NAME e2e_suspenders
+                COMMAND ${TELNETTY_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_suspenders.py
+                        $<TARGET_FILE:server_suspenders> ${_suspenders_args})
+            set_tests_properties(e2e_suspenders PROPERTIES TIMEOUT 120)
+        endif()
+    endif()
+
     # Header hygiene: every header must compile on its own, and all of them
     # together with every implementation enabled, as strict ISO C with no
     # POSIX feature macros and warnings as errors. This is what a downstream
@@ -218,12 +241,13 @@ if(BUILD_TESTS)
             "#define TELNETTY_BUFFER_IMPLEMENTATION\n"
             "#define TELNETTY_OPTIONS_IMPLEMENTATION\n"
             "#define TELNETTY_MUD_IMPLEMENTATION\n"
+            "#define TELNETTY_TERMINAL_IMPLEMENTATION\n"
             "#define TELNETTY_COMPRESSION_IMPLEMENTATION\n"
             "#define TELNETTY_COLOR_IMPLEMENTATION\n"
             "#define TELNETTY_MCP_IMPLEMENTATION\n"
             "#include \"telnetty_core.h\"\n#include \"telnetty_events.h\"\n"
             "#include \"telnetty_buffer.h\"\n#include \"telnetty_options.h\"\n"
-            "#include \"telnetty_mud.h\"\n#include \"telnetty_compression.h\"\n"
+            "#include \"telnetty_mud.h\"\n#include \"telnetty_terminal.h\"\n#include \"telnetty_fingerprint.h\"\n#include \"telnetty_pacing.h\"\n#include \"telnetty_compression.h\"\n"
             "#include \"telnetty_color.h\"\n#include \"telnetty_mcp.h\"\n"
             "int main(void) {\n"
             "    telnetty_context_t* ctx = telnetty_create(0, 0);\n"
