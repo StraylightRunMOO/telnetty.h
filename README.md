@@ -201,7 +201,8 @@ atomic or multi-threaded queue.
 backlog and remaining wire-byte budget. Plain frames that exceed credit
 fail atomically; retry only after draining. Stateful output failure
 (`telnetty_output_failed`) requires retiring the stream, including a
-failed compression transition; compression cannot roll back. If parsing
+failed peer-triggered compression transition. MCCP frame admission in drain
+mode rolls back on ordinary backpressure (see below). If parsing
 returns negative, retire rather than replaying a partly consumed input.
 A control reply that cannot be queued can also require dropping the
 connection; enable the flow policy below to reserve room for protocol traffic.
@@ -278,15 +279,65 @@ yield, mutate the context or destroy it. Cancel an abandoned waiter with
 before destroying the context. No callback runs merely because a
 context is destroyed. Callback storage remains caller-owned.
 
-**Filtered output:** the application cap also bounds writes from an
-outbound filter, including MCCP. A paused/zero-credit filtered send can
-return WOULD_BLOCK before invoking the filter (needed=1, not a prediction
-of compressed size). If a filter has begun consuming input and fails,
-FATAL retires the stream and wakes the scheduler with FAILED; never retry
-that frame. A compressed frame may expand or fail even when the gate is
-open. Transactional filter admission and compression transition budgets
-are separate future work; do not assume this policy alone supplies
-lossless resumable MCCP under tight credit.
+**Filtered output:** MCCP2/3 now use transactional frame admission in
+drain mode (also in the typed send APIs). The entire TELNET frame, including
+escaped IACs and SB framing, is compressed with one sync flush. An accepted
+frame consumes its actual compressed wire bytes; a rejected trial does not
+advance the live compressor, alter stats, expose speculative bytes, or
+invalidate the detached writer lease. The exact compressed size is reported
+as `needed` when a trial exceeds current credit, or TOO_LARGE when it exceeds
+the class's hard cap. If the gate is already paused or credit is zero,
+WOULD_BLOCK can return `needed=1` without attempting a trial; retry after
+waking. NO_MEMORY is also retryable. A rejected trial can grow the producer's
+allocated capacity, but never its published length. The configurable
+`TELNETTY_COMPRESSION_MAX_FRAME` (default MAX_BUFFER_SIZE) bounds logical
+input per trial before IAC escaping; split longer application writes.
+
+The default uses zlib's `deflateCopy` (one transient extra compressor).
+For high-rate small writes on memory-rich connections, opt in to
+`telnetty_compression_set_mirror(ctx, true)` after enabling drain mode.
+This retains a synchronized second compressor. Successful trials replay
+into a discard sink rather than copying zlib state; a rejected trial drops
+the mirror and the next trial clones the committed state. Setting false
+releases the mirror. It costs a second deflate state per enabled connection
+and extra compression CPU; benchmark both on your workload. The legacy
+non-drain integer send path remains unchanged. Arbitrary custom hooks do
+not support rollback and still fail terminally once they consume input.
+
+**Transition ordering:** the start marker is plain; the finish trailer is
+compressed; subsequent plain bytes must follow the trailer. Call
+`telnetty_compression_finish_output(ctx)` to finish outbound MCCP atomically
+without touching inbound compression. On WOULD_BLOCK drain protocol credit
+and retry (do not enqueue post-compression data until OK); on NO_MEMORY,
+retry after allocation pressure clears. `telnetty_compression_cleanup`
+returns -1 instead of discarding the live stream on a blocked finish;
+retry it before the last flush. Peer-driven start/stop transitions have
+to fit the protocol lane: since the parser has consumed input, inability to
+queue their marker/trailer remains terminal. Size the reserve for negotiation
+bursts and trailers; it is not permission to replay a partially parsed read.
+Neither copy mode nor mirror mode makes compressed queues allocation-free.
+
+The reproducible `benchmarks/bench_compression_flow.c` compares legacy,
+transactional copy, and transactional mirror with 64/512/4096-byte frames
+and plain text, random, and IAC-heavy corpora.
+
+Example (Xeon Platinum 8573C, GCC 14.2, zlib 1.3.1, C99
+`-O3 -march=native`, level 6, median of five streams, drain every frame;
+microseconds/frame, lower is better):
+
+| Input | Legacy | Copy | Mirror |
+|---|---:|---:|---:|
+| 64 B text | 2.19 | 52.20 | 4.15 |
+| 64 B IAC-heavy | 22.91 | 51.41 | 4.53 |
+| 512 B text | 4.79 | 54.13 | 7.84 |
+| 4096 B random | 501.91 | 155.13 | 219.46 |
+| 4096 B IAC-heavy | 1129.11 | 466.42 | 866.33 |
+
+The legacy hook flushes each IAC run; transactional modes flush once per
+frame, explaining their wire-size and time advantages on binary payloads.
+For the 64 B IAC-heavy corpus the wire/input ratios were 2.125 (legacy)
+and 0.156 (copy/mirror). These are synthetic repeated corpora in a shared
+cloud environment, not socket throughput or realistic client traffic.
 
 ### Writer progress deadline
 
@@ -677,7 +728,7 @@ telnetty_destroy(ctx);
 
 - **Server:** `telnetty_compression_auto_negotiate()` (or the individual enable calls) offers both. MCCP2 output is compressed inside `telnetty_send()` and every other helper. MCCP3 input is inflated inside `telnetty_process()`, including bytes that arrive in the same read as the client's start marker.
 - **Client:** `telnetty_accept_mccp2()` and `telnetty_accept_mccp3()` accept the server's offers. Inflating and compressing happen in the same places.
-- **Closing:** call `telnetty_compression_cleanup()` before your last flush. It ends outbound streams with `Z_FINISH` so the peer sees a clean end of stream.
+- **Closing:** call `telnetty_compression_cleanup()` before your last flush. It ends outbound streams with `Z_FINISH` so the peer sees a clean end of stream. In drain mode, retry after draining if it returns -1 due to insufficient protocol credit; never send a plain suffix until the finish succeeds.
 - **Errors:** a corrupt inbound stream fires `EVENT_ERROR` with `TELNETTY_ERR_COMPRESSION`, and `telnetty_process()` returns `-1`. Garbage is never delivered as text.
 
 Write output only through Telnetty (`telnetty_send` and friends). A byte appended to the output buffer directly, after MCCP2 starts, corrupts the client's stream. Define `TELNETTY_DEBUG_OUT_HOOK` in a debug build to abort at the next write if that happens. It is a blunt instrument. It works.

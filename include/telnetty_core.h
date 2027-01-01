@@ -391,6 +391,13 @@ enum {
     TELNETTY_OUTPUT_WRITABLE = 4u,
     TELNETTY_OUTPUT_FAILED = 8u
 };
+/* Internal transactional filter framing. Raw commands are already encoded. */
+typedef enum {
+    TELNETTY__FRAME_RAW, TELNETTY__FRAME_DATA, TELNETTY__FRAME_SB
+} telnetty__frame_kind_t;
+typedef telnetty_output_result_t (*telnetty__frame_hook_t)(
+    telnetty_context_t*, const uint8_t*, size_t, telnetty__frame_kind_t,
+    uint8_t, size_t, size_t, size_t*);
 typedef void (*telnetty_output_flow_callback_t)(
     telnetty_context_t* ctx, unsigned events, void* user_data);
 
@@ -477,6 +484,8 @@ struct telnetty_context {
      * The hook must append to out_buffer itself and must not call back
      * into telnetty_send. Return bytes accepted, or -1. */
     int (*out_hook)(struct telnetty_context* ctx, const uint8_t* data, size_t len);
+    telnetty__frame_hook_t out_frame_hook; /* optional atomic frame admission */
+    bool out_frame_mirror; /* opt-in persistent trial state (MCCP) */
 
     /* Optional inbound filter (e.g. MCCP-inflate on the client side). When
      * set, telnetty_process_inbound() will route the raw peer bytes here
@@ -767,8 +776,8 @@ static TELNETTY_UNUSED size_t telnetty_output_application_credit(const telnetty_
 static TELNETTY_UNUSED int telnetty_output_arm(telnetty_context_t* ctx, size_t min_wire);
 static TELNETTY_UNUSED void telnetty_output_cancel_wait(telnetty_context_t* ctx);
 /* Typed send: all-or-nothing for plain frames; nonaliasing caller input
- * borrowed only during call. No allocation on fixed queues. A filter
- * failure is terminal, never retry; stateful expansion is not predictable.
+ * borrowed only during call. Plain fixed queues do not allocate. MCCP
+ * supports transactional frames; arbitrary custom hook failures are fatal.
  * On WOULD_BLOCK no bytes/state changed; needed is for application arm.
  * Use application-class SB for bulk structured messages. */
 static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send(telnetty_context_t* ctx,
@@ -786,8 +795,8 @@ static TELNETTY_UNUSED int telnetty_output_set_stall_timeout(telnetty_context_t*
  * Caller owns timer, scheduler cancellation and context lifetime. */
 static TELNETTY_UNUSED bool telnetty_output_stall_deadline(const telnetty_context_t* ctx,
     uint64_t* deadline_ms);
-/* True means retire the stream; a filter cannot roll back, nor can a
- * stalled output stream resume after its deadline. */
+/* True means retire the stream: a fatal filter/transition error or
+ * expired output deadline cannot be resumed. */
 static inline bool telnetty_output_failed(const telnetty_context_t* ctx) {
     return !ctx || ctx->out_failed;
 }
@@ -1342,13 +1351,7 @@ static inline void telnetty__out_sync(telnetty_context_t* ctx) {
     if (ctx->out_stall_ms) telnetty__output_progress(ctx,false);
 }
 
-/* All outbound bytes go through here so MCCP can wrap the stream. The only
- * other legitimate out_buffer writers are the out_hook itself and the
- * uncompressed MCCP2 start marker written just before the hook goes in.
- * Define TELNETTY_DEBUG_OUT_HOOK to assert that nothing else did. */
-static TELNETTY_UNUSED int telnetty_out_write(telnetty_context_t* ctx, const uint8_t* data, size_t len) {
-    if (!ctx || (!data && len) || len > (size_t)INT_MAX || ctx->out_failed) return -1;
-    if (!len) return 0;
+static inline void telnetty__out_verify(const telnetty_context_t* ctx) {
 #ifdef TELNETTY_DEBUG_OUT_HOOK
     /* Not assert(): release builds define NDEBUG and would drop the check. */
     if (ctx->out_hook && ctx->out_buffer &&
@@ -1359,8 +1362,26 @@ static TELNETTY_UNUSED int telnetty_out_write(telnetty_context_t* ctx, const uin
         abort();
     }
 #endif
+    (void)ctx;
+}
+
+/* All outbound bytes go through here so MCCP can wrap the stream. The only
+ * other legitimate out_buffer writers are the out_hook itself and the
+ * uncompressed MCCP2 start marker written just before the hook goes in.
+ * Define TELNETTY_DEBUG_OUT_HOOK to assert that nothing else did. */
+static TELNETTY_UNUSED int telnetty_out_write(telnetty_context_t* ctx, const uint8_t* data, size_t len) {
+    if (!ctx || (!data && len) || len > (size_t)INT_MAX || ctx->out_failed) return -1;
+    if (!len) return 0;
+    telnetty__out_verify(ctx);
     int rc;
-    if (ctx->out_hook) {
+    if (ctx->out_frame_hook && ctx->out_drain) {
+        size_t encoded = 0;
+        telnetty_output_result_t r = ctx->out_frame_hook(ctx, data, len,
+            TELNETTY__FRAME_RAW, 0, telnetty_output_credit(ctx),
+            ctx->out_pending_limit, &encoded);
+        if (r.status == TELNETTY_OUTPUT_FATAL) ctx->out_failed = true;
+        rc = r.status == TELNETTY_OUTPUT_OK ? (int)encoded : -1;
+    } else if (ctx->out_hook) {
         rc = ctx->out_hook(ctx, data, len);
         if (rc != (int)len) {
             ctx->out_failed = true;
@@ -1378,6 +1399,7 @@ static TELNETTY_UNUSED void telnetty_set_out_hook(
 ) {
     if (!ctx) return;
     ctx->out_hook = hook;
+    ctx->out_frame_hook = NULL;
     telnetty__out_sync(ctx);
 }
 
@@ -2498,6 +2520,23 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty__send_admitted(
     size_t before = b->length, saved = b->limit;
     bool blocked = (app && ctx->out_paused) || !credit;
 
+    if (ctx->out_frame_hook && !blocked) {
+        telnetty__out_verify(ctx);
+        size_t encoded = 0;
+        r = ctx->out_frame_hook(ctx, data, length,
+            sb ? TELNETTY__FRAME_SB : TELNETTY__FRAME_DATA,
+            option, credit, cap, &encoded);
+        if (r.status == TELNETTY_OUTPUT_OK) {
+            ctx->stats.bytes_sent += encoded;
+            *legacy = sb ? 0 : (int)encoded;
+        } else if (r.status == TELNETTY_OUTPUT_FATAL) {
+            ctx->out_failed = true;
+        }
+        telnetty__out_sync(ctx);
+        if (ctx->out_app_limit) telnetty__flow_refresh(ctx);
+        return r;
+    }
+
     /* A filtered frame cannot predict its wire size. Scope the actual
      * append budget so even a failed filter cannot consume the reserve. */
     if (!blocked) {
@@ -2544,7 +2583,7 @@ static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send_sb(
 }
 static TELNETTY_UNUSED int telnetty_send(telnetty_context_t* ctx,
     const uint8_t* TELNETTY_RESTRICT data, size_t length) {
-    if (!ctx || !ctx->out_app_limit) return telnetty__send_encoded(ctx,data,length);
+    if (!ctx || (!ctx->out_app_limit && !(ctx->out_drain && ctx->out_frame_hook))) return telnetty__send_encoded(ctx,data,length);
     int rc;
     (void)telnetty__send_admitted(ctx,data,length,false,0,TELNETTY_OUTPUT_APPLICATION,&rc);
     return rc;
@@ -2553,7 +2592,7 @@ static TELNETTY_UNUSED int telnetty_send(telnetty_context_t* ctx,
  * use the class-aware API to honor the reserve. */
 static TELNETTY_UNUSED int telnetty_send_subnegotiation(telnetty_context_t* ctx,
     uint8_t option, const uint8_t* data, size_t length) {
-    if (!ctx || !ctx->out_app_limit) return telnetty__sb_encoded(ctx,option,data,length);
+    if (!ctx || (!ctx->out_app_limit && !(ctx->out_drain && ctx->out_frame_hook))) return telnetty__sb_encoded(ctx,option,data,length);
     int rc;
     (void)telnetty__send_admitted(ctx,data,length,true,option,TELNETTY_OUTPUT_PROTOCOL,&rc);
     return rc;
@@ -2562,7 +2601,7 @@ static TELNETTY_UNUSED int telnetty_send_subnegotiation(telnetty_context_t* ctx,
 /* Legacy bulk helpers retain their int result while sharing the app lane. */
 static TELNETTY_UNUSED int telnetty__send_application_sb(telnetty_context_t* ctx,
     uint8_t option, const uint8_t* data, size_t length) {
-    if (!ctx || !ctx->out_app_limit) return telnetty__sb_encoded(ctx,option,data,length);
+    if (!ctx || (!ctx->out_app_limit && !(ctx->out_drain && ctx->out_frame_hook))) return telnetty__sb_encoded(ctx,option,data,length);
     return telnetty_output_send_sb(ctx,option,data,length,TELNETTY_OUTPUT_APPLICATION).status ==
         TELNETTY_OUTPUT_OK ? 0 : -1;
 }

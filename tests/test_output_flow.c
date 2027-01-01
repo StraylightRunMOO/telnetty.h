@@ -211,7 +211,7 @@ static void mccp(void) {
     uint8_t noise[256];
     for(size_t i=0;i<sizeof(noise);++i) noise[i]=(uint8_t)(random32()&127u);
     r=telnetty_output_send(c,noise,sizeof(noise));
-    check(r.status==TELNETTY_OUTPUT_FATAL && n.failed==1 &&
+    check(r.status==TELNETTY_OUTPUT_TOO_LARGE && n.failed==0 &&
         telnetty_output_pending(c)<=64,"MCCP expansion cannot spend reserve");
     telnetty_destroy(c);
 }
