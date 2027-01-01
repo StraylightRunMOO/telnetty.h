@@ -763,20 +763,38 @@ The examples live in `examples/`. Each is one file you can read top to bottom. T
 | `server_simple [port]` | `poll()` chat server: line input, NAWS/TTYPE, MCCP2/MCCP3, color, partial writes, timeouts |
 | `client_simple [host] [port]` | Line-mode client: answers TTYPE/NAWS, accepts MCCP2/MCCP3 |
 | `server_libuv [port]` | Echo server on a libuv loop; built only when libuv is installed |
-| `server_suspenders` | Optional C11 coroutine server |
+| `server_suspenders` | Optional C11 coroutine echo server: stable leases, bounded credit, readiness, MCCP2 |
 
-`server_suspenders` is an optional C11 echo server using [Suspenders](https://github.com/StraylightRunMOO/suspenders.h) and [Memento](https://github.com/StraylightRunMOO/memento). Suspenders currently expects Memento 3.x. It is useful when you want to see a Telnetty context inside a coroutine-based TCP loop and have already accepted the additional dependencies.
+`server_suspenders` is an optional POSIX C11 echo server using [Suspenders](https://github.com/StraylightRunMOO/suspenders.h) >= 1.3.0 and [Memento](https://github.com/StraylightRunMOO/memento) 3.x. It demonstrates the transport-independent Telnetty output and readiness APIs over actual TCP sockets.
 
 ```sh
 cmake -S . -B build-suspenders \
-  -DBUILD_SUSPENDERS_EXAMPLE=ON \
+  -DBUILD_SUSPENDERS_EXAMPLE=ON -DBUILD_TESTS=ON \
   -DMEMENTO_INCLUDE_DIR=/path/to/memento/include \
   -DSUSPENDERS_INCLUDE_DIR=/path/to/suspenders/include
 cmake --build build-suspenders --target server_suspenders
 ./build-suspenders/server_suspenders
 ```
 
-It listens on port 4001. The example deliberately starts one worker because each Telnetty context belongs to one thread. That is a useful constraint to see in a small example, before it turns up in a production incident. You probably don't need threading for a game nobody's going to play anyway. But we admire the optimism.
+The demo listens on **127.0.0.1:4001** by default. Arguments are positional:
+
+```sh
+# port, flush batch, MCCP2 (0/1), SO_SNDBUF (0=OS default), stall ms, record bytes (0=per read)
+./build-suspenders/server_suspenders 4001 16 1 0 3000 0
+# Real loopback regression tests and optional client-driven benchmark
+(cd build-suspenders && ctest -R e2e_suspenders --output-on-failure)
+python3 tests/e2e_suspenders.py ./build-suspenders/server_suspenders --bench
+# Add --no-zlib if built without zlib. Port 0 selects an ephemeral port.
+```
+
+- One worker owns the connection, parser and writer. The reader and writer are separate coroutines, **not** parallel threads. Telnetty callbacks only collect events or copy data into bounded staging; no yielding inside dispatch. The reader submits outside the parser and awaits a coalesced one-shot credit edge when admission fails. The writer pumps logical records, acquires a stable wire lease, writes the oldest prefix, acknowledges exactly the returned byte count, and reacquires. A positive short write is progress, not failure. Failed writes retire the connection.
+- The example caps logical and wire pending bytes at 32 KiB / 16 KiB respectively, with 4 KiB / 2 KiB reserved for protocol traffic, plus 8 KiB application staging. These are queue limits, not total per-connection RSS (allocated backing buffers, codec, allocator and coroutine stacks also consume memory). Up to 128 sessions. The reader stops reading when application admission cannot progress.
+- MTTS, CHARSET, NAWS and GMCP negotiation starts before the first application banner, with a 500 ms readiness budget for terminal type and charset (window size is not a prerequisite). The colored UTF-8 greeting requires positively negotiated capabilities; unknown or silent peers receive ASCII. The fingerprint observer records per-session evidence but does not choose rendering or grant privileges. Optional outbound MCCP2 uses the ordered compression-finish barrier on clean EOF.
+- Disconnect and shutdown cancel/join the writer before destroying a context or closing its hose. The 100 ms read/credit maintenance deadline permits readiness/stall checks and signal-driven shutdown. Each writer has its own progress deadline; no retry of uncertain writes. Both coroutines yield after a bounded number of immediate operations.
+
+Two Suspenders 1.3.0 details matter here: its stream-write helper can lose the positive prefix in a final error return, so the example uses the single-operation POSIX `suspenders_hose_writev` API and scopes its deadline to the writer. The TCP listener helper ignores the URI host in that release; this example explicitly creates and adopts a nonblocking loopback listener instead. Linux builds without liburing use the poll backend. Moving to a multi-worker deployment will require explicit connection affinity for both coroutines; this one-worker demonstration does not establish that contract for migratory coroutines. Only loopback peers are used by the automated tests.
+
+The optional benchmark fixes an application record at 64 bytes and compares flush groups 1 and 16 at bursts of 1 and 16 records, with and without MCCP2. It reports client RTT, echoed MiB/s, wire and application bytes (including warmup), actual write calls, doorbell wait calls (not necessarily scheduler parks), and whole-server-process CPU time. It is a closed-loop, synthetic echo workload, not a WAN or maximum-throughput benchmark. For incompressible or lightly loaded peers the compression result will differ.
 
 ## Using it in a C program
 
