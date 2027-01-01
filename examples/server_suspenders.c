@@ -1,5 +1,5 @@
 /*
- * Loopback Telnet echo server: Telnetty + Suspenders v1.3.0 + Memento.
+ * Loopback Telnet echo server: Telnetty + Suspenders >= v1.3.0 + Memento.
  * One worker, two same-worker coroutines per connection. Callbacks never
  * yield or mutate Telnetty; doorbells are delivered after each API returns.
  * Only the writer holds a wire lease, only the reader feeds the parser,
@@ -129,19 +129,32 @@ static bool failed(const connection_t* c) {
     return c->abort||telnetty_output_failed(c->ctx)||telnetty_receive_failed(c->ctx);
 }
 
-/* Suspenders v1.3.0's stream write loops until the requested length is
- * written and can return -1 after a positive prefix. The POSIX writev API
- * issues one write instead; its positive result is the precise progress.
- * Scope the deadline to this writer coroutine, never retry a failed write. */
+/* Suspenders >= 1.4 has a progress-returning scoped write. The v1.3
+ * fallback uses POSIX writev (the old write-all helper can return -1
+ * after a positive prefix). Never retry a failed/uncertain write. */
 static ssize_t write_some(connection_t* c,const telnetty_output_view_t* view,size_t n) {
     uint64_t deadline;
     if(!telnetty_output_stall_deadline(c->ctx,&deadline)) return -1;
+#if SUSPENDERS_VERSION_NUMBER >= 10400
+    return suspenders_hose_write_some_dl(&c->hose,view->data,n,deadline*UINT64_C(1000000));
+#else
     if(suspenders_deadline(deadline*UINT64_C(1000000))!=SUSPENDERS_OK) return -1;
     /* POSIX iovec uses void*, but writev never mutates the borrowed view. */
     struct iovec iov={(void*)view->data,n};
     ssize_t sent=suspenders_hose_writev(&c->hose,&iov,1);
     (void)suspenders_deadline(0);
     return sent;
+#endif
+}
+
+/* v1.4 makes the lifetime affinity explicit, not dependent on the number
+ * of runtime workers. The v1.3 demo always initializes a single worker. */
+static suspenders_cr_t* spawn_owned(void (*fn)(void*),void* arg) {
+#if SUSPENDERS_VERSION_NUMBER >= 10400
+    return suspenders_spawn_local(fn,arg,SUSPENDERS_QOS_NORMAL);
+#else
+    return suspenders_spawn(fn,arg,SUSPENDERS_QOS_NORMAL);
+#endif
 }
 
 static void writer_main(void* arg) {
@@ -295,7 +308,7 @@ static void serve_client(void* arg) {
     c->work=suspenders_chan_create(sizeof(unsigned char),1);
     c->credit=suspenders_chan_create(sizeof(unsigned char),1);
     if(!configure(c)) goto done;
-    c->writer=suspenders_spawn(writer_main,c,SUSPENDERS_QOS_NORMAL);
+    c->writer=spawn_owned(writer_main,c);
     if(!c->writer) goto done;
     uint64_t limit=c->accepted_ns+(uint64_t)READY_MS*UINT64_C(1000000);
     /* A silent/legacy peer gets a deterministic fallback. Early input is
@@ -367,7 +380,7 @@ static void accept_clients(void* arg) {
         if(!c) { suspenders_hose_close(&hose); continue; }
         memset(c,0,sizeof(*c)); c->hose=hose; c->heap=heap; c->accepted_ns=suspenders_now_ns();
         ++live_clients;
-        if(!suspenders_spawn(serve_client,c,SUSPENDERS_QOS_NORMAL)) {
+        if(!spawn_owned(serve_client,c)) {
             suspenders_hose_close(&c->hose); memento_thread_heap_free(heap,c,sizeof(*c)); --live_clients;
         }
     }
@@ -375,10 +388,14 @@ static void accept_clients(void* arg) {
     running=0;
 }
 
-/* v1.3.0 TCP listen ignores the URI host and binds INADDR_ANY. Adopt a
- * nonblocking loopback listener using the public transport registry and
- * hose fields so the example/bench cannot accidentally expose an echo port. */
+/* v1.4 respects the explicit bind address. v1.3.0 ignores the URI host;
+ * adopt a nonblocking loopback listener instead on that release. */
 static bool listen_loopback(suspenders_hose_t* listener,unsigned port) {
+#if SUSPENDERS_VERSION_NUMBER >= 10400
+    char uri[48];
+    int n=snprintf(uri,sizeof(uri),"tcp://127.0.0.1:%u",port);
+    return n>0&&(size_t)n<sizeof(uri)&&suspenders_hose_listen(listener,uri);
+#else
     const suspenders_transport_ops_t* ops=suspenders_transport_find("tcp://");
     if(!ops) return false;
     int fd=socket(AF_INET,SOCK_STREAM,0);
@@ -396,6 +413,7 @@ static bool listen_loopback(suspenders_hose_t* listener,unsigned port) {
     listener->fd=fd; listener->roles=SUSPENDERS_HOSE_ROLE_LISTENER;
     listener->protocol=SUSPENDERS_HOSE_PROTO_TCP; listener->transport=ops;
     return true;
+#endif
 }
 static bool parse_unsigned(const char* arg,unsigned max,unsigned* out) {
     char* end=NULL; errno=0;
