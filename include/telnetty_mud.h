@@ -1887,8 +1887,11 @@ static TELNETTY_UNUSED void telnetty_mtts_handler(
             d->flags = 0;
         } else if (command == TELNETTY_WILL &&
                    telnetty_get_option_state(ctx, option, false) == TELNETTY_Q_YES) {
-            if (d->refused) {
+            if (d->refused || d->queries_sent || d->negotiation_complete) {
                 d->refused = false;
+                d->flags_known = false;
+                d->flags = 0;
+                d->query_outstanding = false;
                 d->negotiation_complete = false;
                 d->queries_sent = 0;
                 d->cycle = 0;

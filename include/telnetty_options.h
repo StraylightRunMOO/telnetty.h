@@ -724,8 +724,11 @@ static TELNETTY_UNUSED void telnetty_ttype_handler(
     if (!ctx) return;
     telnetty_terminal_type_data_t* td = (telnetty_terminal_type_data_t*)user_data;
     /* After peer WILL settles (him=YES), request the type once via SEND. */
-    if (command == TELNETTY_WILL && (!td || !td->query_sent)) {
-        if (telnetty_query_terminal_type(ctx) == 0 && td) td->query_sent = true;
+    if (command == TELNETTY_WONT && td) {
+        TELNETTY_OPTIONS_FREE(td->terminal_type); td->terminal_type = NULL; td->query_sent = false;
+    } else if (command == TELNETTY_WILL && td) {
+        TELNETTY_OPTIONS_FREE(td->terminal_type); td->terminal_type = NULL;
+        td->query_sent = telnetty_query_terminal_type(ctx) == 0;
     }
 }
 
@@ -738,9 +741,9 @@ static TELNETTY_UNUSED void telnetty_ttype_sb_handler(
     size_t length,
     void* user_data
 ) {
-    (void)ctx; (void)option;
     telnetty_terminal_type_data_t* td = (telnetty_terminal_type_data_t*)user_data;
-    if (!td || length < 1 || data[0] != 0 /* IS */) return;
+    if (!td || !td->query_sent || telnetty_get_option_state(ctx, option, false) != TELNETTY_Q_YES ||
+        length < 2 || data[0] != 0 /* IS */) return;
     size_t n = length - 1;
     if (n > td->max_length) n = td->max_length;
     char* name = (char*)TELNETTY_OPTIONS_MALLOC(n + 1);
@@ -809,7 +812,7 @@ static TELNETTY_UNUSED void telnetty_naws_handler(
 ) {
     if (!ctx || option != TELNETTY_TELOPT_NAWS) return;
     telnetty_window_size_data_t* wd = (telnetty_window_size_data_t*)user_data;
-    if (command == TELNETTY_WONT && wd) wd->size_received = false;
+    if ((command == TELNETTY_WONT || command == TELNETTY_WILL) && wd) wd->size_received = false;
 }
 
 /* IAC SB NAWS <w16> <h16> IAC SE. The core parser has already collapsed

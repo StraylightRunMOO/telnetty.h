@@ -354,6 +354,7 @@ struct telnetty_buffer {
     size_t offset;                      /**< Read offset */
     struct telnetty_buffer* next;         /**< Next buffer in chain */
     int flags;                          /**< Buffer flags */
+    size_t limit;                       /**< Logical append limit if LIMITED */
 };
 
 /* Buffer flags */
@@ -361,6 +362,9 @@ struct telnetty_buffer {
 #define TELNETTY_BUFFER_FLAG_DYNAMIC  0x02    /**< Dynamic buffer, free on release */
 #define TELNETTY_BUFFER_FLAG_CHAINED  0x04    /**< Part of a buffer chain */
 #define TELNETTY_BUFFER_FLAG_COMPRESS 0x08    /**< Contains compressed data */
+#define TELNETTY_BUFFER_FLAG_LIMITED  0x10    /**< Explicit logical limit, including zero */
+
+typedef struct { const uint8_t* data; size_t length; uint64_t generation; } telnetty_output_view_t;
 
 /* ============================================================================
  * Option Management
@@ -498,6 +502,11 @@ struct telnetty_context {
      * when TELNETTY_DEBUG_OUT_HOOK is defined (see telnetty_out_write). */
     size_t out_checked_len;
     bool out_failed;                    /**< An output filter failed; retire stream */
+    telnetty_buffer_t* out_drain;        /**< Detached/standby buffer, NULL in legacy mode */
+    size_t out_pending_limit;            /**< Aggregate wire backlog bound */
+    uint64_t out_generation;
+    void (*terminal_observer)(struct telnetty_context*, uint8_t, void*);
+    void* terminal_observer_data;
 };
 
 /* Context flags */
@@ -679,6 +688,40 @@ static TELNETTY_UNUSED telnetty_buffer_t* telnetty_get_output_buffer(telnetty_co
  */
 static TELNETTY_UNUSED int telnetty_flush(telnetty_context_t* ctx);
 
+/* Opt into stable two-buffer draining. max_pending bounds total queued
+ * wire bytes, including in-flight bytes; zero uses MAX_BUFFER_SIZE.
+ * initial_spare=0 uses modest default capacity. Existing queued bytes
+ * preserved; 0 success, -1 failure unchanged. One owner, one writer. */
+static TELNETTY_UNUSED int telnetty_output_enable(telnetty_context_t* ctx,
+    size_t max_pending, size_t initial_spare);
+/* Borrow three exclusive, nonoverlapping, writable scratch arrays through
+ * destroy. Each output array has out_capacity bytes, aggregate budget
+ * out_capacity. SB scratch has sb_capacity bytes. No payload allocation,
+ * growth or free; context/descriptors and options still allocate. NULL
+ * on invalid sizes or OOM. Drain mode active, no legacy input allocation. */
+static TELNETTY_UNUSED telnetty_context_t* telnetty_create_fixed(
+    telnetty_event_callback_t event_cb, void* user_data,
+    uint8_t* out_a, uint8_t* out_b, size_t out_capacity, uint8_t* sb, size_t sb_capacity);
+/* Queued wire bytes (including in-flight) and remaining credit on the
+ * owner thread. Invalid context returns zero. */
+static TELNETTY_UNUSED size_t telnetty_output_pending(const telnetty_context_t* ctx);
+static TELNETTY_UNUSED size_t telnetty_output_credit(const telnetty_context_t* ctx);
+/* True means retire the stream; a stateful filter cannot roll back. */
+static inline bool telnetty_output_failed(const telnetty_context_t* ctx) {
+    return !ctx || ctx->out_failed;
+}
+/* Acquire oldest batch: 1 view, 0 empty, -1 misuse/failed filter.
+ * Pointer stable across producer calls and owner-thread coroutine
+ * suspension, until fully consumed or destroy. No allocation or copy.
+ * One non-reentrant writer; never destroy while parked. */
+static TELNETTY_UNUSED int telnetty_output_acquire(telnetty_context_t* ctx,
+    telnetty_output_view_t* view);
+/* Acknowledge actual wire bytes written with exact current view. Stale
+ * or oversized acknowledgement fails unchanged. Reacquire after each
+ * positive consume (zero is no-op). No allocations or memmove. */
+static TELNETTY_UNUSED int telnetty_output_consume(telnetty_context_t* ctx,
+    const telnetty_output_view_t* view, size_t written);
+
 /** Install or clear the outbound byte filter. NULL restores raw writes. */
 static TELNETTY_UNUSED void telnetty_set_out_hook(
     telnetty_context_t* ctx,
@@ -789,6 +832,11 @@ static inline void telnetty_fire_event(
     if (telnetty__extended_dispatch_hook && ctx->event_handlers) {
         telnetty__extended_dispatch_hook(ctx, event, data);
     }
+}
+
+/* Optional post-state-change observer. No callback for ordinary DATA. */
+static inline void telnetty__option_observe(telnetty_context_t* ctx, uint8_t option) {
+    if (ctx->terminal_observer) ctx->terminal_observer(ctx, option, ctx->terminal_observer_data);
 }
 
 /** Return the last error surfaced through EVENT_ERROR. Zero if none. */
@@ -962,6 +1010,7 @@ static TELNETTY_UNUSED void telnetty_tick(telnetty_context_t* ctx, uint64_t now_
         if (us_pending)  opt->us  = TELNETTY_Q_NO;
         if (him_pending) opt->him = TELNETTY_Q_NO;
         opt->deadline_ms = 0;
+        telnetty__option_observe(ctx, (uint8_t)i);
 
         telnetty_report_error(ctx, TELNETTY_ERR_TIMEOUT,
                               "option negotiation timed out");
@@ -1013,6 +1062,7 @@ static TELNETTY_UNUSED telnetty_buffer_t* telnetty_buffer_create(size_t initial_
     buffer->offset = 0;
     buffer->next = NULL;
     buffer->flags = TELNETTY_BUFFER_FLAG_DYNAMIC;
+    buffer->limit = 0;
     
     return buffer;
 }
@@ -1031,43 +1081,34 @@ static TELNETTY_UNUSED void telnetty_buffer_destroy(telnetty_buffer_t* buffer) {
     TELNETTY_FREE(buffer);
 }
 
+static inline size_t telnetty__buffer_limit(const telnetty_buffer_t* b) {
+    return (b->flags & TELNETTY_BUFFER_FLAG_LIMITED) ? b->limit : TELNETTY_MAX_BUFFER_SIZE;
+}
 static TELNETTY_UNUSED int telnetty_buffer_append(telnetty_buffer_t* buffer, const uint8_t* data, size_t length) {
     if (!buffer || !data || length == 0) return 0;
 
     /* Keep both the size arithmetic and legacy int return value bounded. */
-    if (length > TELNETTY_MAX_BUFFER_SIZE ||
-        buffer->length > TELNETTY_MAX_BUFFER_SIZE - length ||
+    size_t limit = telnetty__buffer_limit(buffer);
+    if (length > limit ||
+        buffer->length > limit - length ||
         length > (size_t)INT_MAX) return -1;
     size_t required = buffer->length + length;
 
-    /* Check if we need to grow the buffer */
     if (required > buffer->size) {
-        size_t new_size = buffer->size;
-        if (new_size == 0) new_size = TELNETTY_INITIAL_BUFFER_SIZE;
+        if (!(buffer->flags & TELNETTY_BUFFER_FLAG_DYNAMIC)) return -1;
+        size_t new_size = buffer->size ? buffer->size : TELNETTY_INITIAL_BUFFER_SIZE;
+        if (new_size > limit) new_size = limit;
         while (new_size < required) {
-            if (new_size > TELNETTY_MAX_BUFFER_SIZE / 2) {
-                new_size = TELNETTY_MAX_BUFFER_SIZE;
-                break;
-            }
-            new_size *= 2;
+            if (new_size > limit / 2u) { new_size = limit; break; }
+            new_size *= 2u;
         }
-        
-        /* Cap at maximum buffer size */
-        if (new_size > TELNETTY_MAX_BUFFER_SIZE) {
-            new_size = TELNETTY_MAX_BUFFER_SIZE;
-        }
-        
-        if (new_size < required) {
-            return -1; /* Would exceed maximum size */
-        }
-        
+        if (new_size < required) return -1;
         uint8_t* new_data = (uint8_t*)TELNETTY_REALLOC(buffer->data, new_size);
         if (!new_data) return -1;
-        
         buffer->data = new_data;
         buffer->size = new_size;
     }
-    
+
     /* Append the data */
     memcpy(buffer->data + buffer->length, data, length);
     buffer->length += length;
@@ -1079,6 +1120,8 @@ static TELNETTY_UNUSED int telnetty_buffer_reserve(telnetty_buffer_t* buffer, si
     if (!buffer) return -1;
     
     if (size <= buffer->size) return 0;
+    if (!(buffer->flags & TELNETTY_BUFFER_FLAG_DYNAMIC) ||
+        ((buffer->flags & TELNETTY_BUFFER_FLAG_LIMITED) && size > buffer->limit)) return -1;
     
     uint8_t* new_data = (uint8_t*)TELNETTY_REALLOC(buffer->data, size);
     if (!new_data) return -1;
@@ -1265,6 +1308,7 @@ static TELNETTY_UNUSED void telnetty_option_set_user_data(
         opt->user_data_free(opt->user_data);
     opt->user_data = user_data;
     opt->user_data_free = freer;
+    telnetty__option_observe(ctx, option);
 }
 
 /* ============================================================================
@@ -1341,6 +1385,7 @@ static TELNETTY_UNUSED void telnetty_destroy(telnetty_context_t* ctx) {
     /* Free buffers */
     if (ctx->in_buffer) telnetty_buffer_destroy(ctx->in_buffer);
     if (ctx->out_buffer) telnetty_buffer_destroy(ctx->out_buffer);
+    if (ctx->out_drain) telnetty_buffer_destroy(ctx->out_drain);
     if (ctx->sb_buffer) telnetty_buffer_destroy(ctx->sb_buffer);
 
     /* Free option handlers */
@@ -1367,6 +1412,14 @@ static TELNETTY_UNUSED void telnetty_destroy(telnetty_context_t* ctx) {
 }
 
 /* Forward declaration for helper function */
+/* Fixed caller-owned SB scratch defines a lower payload limit. */
+static inline size_t telnetty__sb_cap(const telnetty_context_t* ctx) {
+    size_t cap = TELNETTY_MAX_SB_LENGTH;
+    if (cap > TELNETTY_MAX_BUFFER_SIZE) cap = TELNETTY_MAX_BUFFER_SIZE;
+    if (ctx->sb_buffer && (ctx->sb_buffer->flags & TELNETTY_BUFFER_FLAG_STATIC) &&
+        ctx->sb_buffer->size < cap) cap = ctx->sb_buffer->size;
+    return cap;
+}
 static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_t byte);
 static TELNETTY_UNUSED void telnetty__discard_sb(telnetty_context_t* ctx,
                                                 telnetty_error_t err, const char* msg);
@@ -1512,8 +1565,8 @@ static TELNETTY_UNUSED int telnetty__parse(
             const uint8_t* iac = (const uint8_t*)memchr(p, TELNETTY_IAC, rem);
             size_t run = iac ? (size_t)(iac - p) : rem;
 
-            size_t cap_left = (ctx->sb_length < TELNETTY_MAX_SB_LENGTH)
-                ? (TELNETTY_MAX_SB_LENGTH - ctx->sb_length) : 0;
+            size_t cap = telnetty__sb_cap(ctx);
+            size_t cap_left = ctx->sb_length < cap ? cap - ctx->sb_length : 0;
             size_t take = (run < cap_left) ? run : cap_left;
 
             if (take > 0) {
@@ -1526,7 +1579,7 @@ static TELNETTY_UNUSED int telnetty__parse(
 
             if (take < run) {
                 telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW,
-                                     "SB payload exceeds TELNETTY_MAX_SB_LENGTH");
+                                     "SB payload exceeds configured cap");
             }
 
             processed += (int)run;
@@ -1782,7 +1835,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
                                him == TELNETTY_Q_WANTYES_OP || him == TELNETTY_Q_WANTNO_OP);
             if (!us_pending && !him_pending) opt->deadline_ms = 0;
         }
-
+        telnetty__option_observe(ctx, option);
         return 1;
     }
     
@@ -1794,7 +1847,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             /* First SB byte = option; store separately, not in payload. */
             ctx->current_option = byte;
             ctx->sb_got_option = 1;
-        } else if (ctx->sb_length >= TELNETTY_MAX_SB_LENGTH) {
+        } else if (ctx->sb_length >= telnetty__sb_cap(ctx)) {
             telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW, "SB payload exceeds cap");
         } else if (telnetty_buffer_append(ctx->sb_buffer, &byte, 1) != 1) {
             telnetty__discard_sb(ctx, TELNETTY_ERR_ALLOC, "SB buffer append failed");
@@ -1843,6 +1896,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
 
             /* Post-handler observation; getters now reflect the option handler.
              * Like SB, payload is borrowed until callback returns. */
+            telnetty__option_observe(ctx, option);
             telnetty_fire_event(ctx, TELNETTY_EVENT_SE, &event);
 
             /* Reset subnegotiation buffer */
@@ -1855,7 +1909,7 @@ static TELNETTY_UNUSED int telnetty_process_byte(telnetty_context_t* ctx, uint8_
             /* Escaped IAC inside SB — append one 0xFF byte. */
             if (!ctx->sb_got_option) {
                 telnetty__discard_sb(ctx, TELNETTY_ERR_PROTOCOL, "SB missing option");
-            } else if (ctx->sb_length >= TELNETTY_MAX_SB_LENGTH) {
+            } else if (ctx->sb_length >= telnetty__sb_cap(ctx)) {
                 telnetty__discard_sb(ctx, TELNETTY_ERR_SB_OVERFLOW, "SB payload exceeds cap");
             } else if (telnetty_buffer_append(ctx->sb_buffer, &byte, 1) != 1) {
                 telnetty__discard_sb(ctx, TELNETTY_ERR_ALLOC, "SB buffer append failed");
@@ -1881,12 +1935,13 @@ static TELNETTY_UNUSED int telnetty__plain_frame(telnetty_context_t* ctx,
     const uint8_t* data, size_t length, bool sb, uint8_t option) {
     telnetty_buffer_t* b = ctx->out_buffer;
     size_t overhead = sb ? 5u : 0u;
-    if (!b || ctx->out_failed || length > (size_t)INT_MAX ||
-        length > TELNETTY_MAX_BUFFER_SIZE || overhead > TELNETTY_MAX_BUFFER_SIZE - length ||
-        b->length > TELNETTY_MAX_BUFFER_SIZE - length - overhead) return -1;
+    if (!b || ctx->out_failed || length > (size_t)INT_MAX) return -1;
+    size_t limit = telnetty__buffer_limit(b);
+    if (length > limit || overhead > limit - length ||
+        b->length > limit - length - overhead) return -1;
     size_t wire = length + overhead;
     if (wire > (size_t)INT_MAX) return -1;
-    size_t budget = TELNETTY_MAX_BUFFER_SIZE - b->length;
+    size_t budget = limit - b->length;
     /* Keep the common plain text path as one memchr and one append. */
     const uint8_t* iac = length ? (const uint8_t*)memchr(data, TELNETTY_IAC, length) : NULL;
     if (!sb && !iac) {
@@ -1911,9 +1966,10 @@ static TELNETTY_UNUSED int telnetty__plain_frame(telnetty_context_t* ctx,
         size_t need = b->length + wire;
         if (need > b->size) {
             size_t cap = b->size ? b->size : TELNETTY_INITIAL_BUFFER_SIZE;
+            if (cap > limit) cap = limit;
             while (cap < need) {
-                if (cap > TELNETTY_MAX_BUFFER_SIZE / 2u) {
-                    cap = TELNETTY_MAX_BUFFER_SIZE;
+                if (cap > limit / 2u) {
+                    cap = limit;
                     break;
                 }
                 cap *= 2u;
@@ -2145,6 +2201,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
         }
     }
 
+    telnetty__option_observe(ctx, option);
     return 0;
 }
 
@@ -2218,13 +2275,108 @@ static TELNETTY_UNUSED int telnetty_register_sb_handler(
     return 0;
 }
 
-static TELNETTY_UNUSED telnetty_buffer_t* telnetty_get_output_buffer(telnetty_context_t* ctx) {
+static inline void telnetty__output_budget(telnetty_context_t* ctx) {
+    size_t detached = ctx->out_drain->length - ctx->out_drain->offset;
+    ctx->out_buffer->flags |= TELNETTY_BUFFER_FLAG_LIMITED;
+    ctx->out_buffer->limit = ctx->out_pending_limit - detached;
+}
+static TELNETTY_UNUSED int telnetty_output_enable(telnetty_context_t* ctx,
+    size_t max_pending, size_t initial_spare) {
+    if (!ctx || !ctx->out_buffer || ctx->out_drain || ctx->out_failed ||
+        ctx->out_buffer->offset) return -1;
+    if (!max_pending) max_pending = TELNETTY_MAX_BUFFER_SIZE;
+    if (!max_pending || max_pending > TELNETTY_MAX_BUFFER_SIZE ||
+        ctx->out_buffer->length > max_pending || initial_spare > max_pending) return -1;
+    if (!initial_spare) initial_spare = max_pending < TELNETTY_SMALL_BUFFER_SIZE ?
+        max_pending : TELNETTY_SMALL_BUFFER_SIZE;
+    telnetty_buffer_t* spare = telnetty_buffer_create(initial_spare);
+    if (!spare) return -1;
+    ctx->out_drain = spare;
+    ctx->out_pending_limit = max_pending;
+    telnetty__output_budget(ctx);
+    return 0;
+}
+static TELNETTY_UNUSED telnetty_buffer_t* telnetty__borrow_buffer(uint8_t* data, size_t n) {
+    telnetty_buffer_t* b = (telnetty_buffer_t*)TELNETTY_MALLOC(sizeof(*b));
+    if (!b) return NULL;
+    memset(b, 0, sizeof(*b));
+    b->data = data; b->size = n; b->flags = TELNETTY_BUFFER_FLAG_STATIC;
+    return b;
+}
+static TELNETTY_UNUSED telnetty_context_t* telnetty_create_fixed(
+    telnetty_event_callback_t event_cb, void* user_data,
+    uint8_t* out_a, uint8_t* out_b, size_t out_capacity, uint8_t* sb, size_t sb_capacity) {
+    if (!out_a || !out_b || !sb || !out_capacity || !sb_capacity ||
+        out_capacity > TELNETTY_MAX_BUFFER_SIZE || sb_capacity > TELNETTY_MAX_BUFFER_SIZE ||
+        out_a == out_b || out_a == sb || out_b == sb) return NULL;
+    telnetty_context_t* ctx = (telnetty_context_t*)TELNETTY_MALLOC(sizeof(*ctx));
     if (!ctx) return NULL;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->state = TELNETTY_STATE_DATA; ctx->event_cb = event_cb; ctx->user_data = user_data;
+    ctx->out_buffer = telnetty__borrow_buffer(out_a, out_capacity);
+    ctx->out_drain = telnetty__borrow_buffer(out_b, out_capacity);
+    ctx->sb_buffer = telnetty__borrow_buffer(sb, sb_capacity);
+    if (!ctx->out_buffer || !ctx->out_drain || !ctx->sb_buffer) {
+        telnetty_destroy(ctx); return NULL;
+    }
+    ctx->config.max_buffer_size = out_capacity;
+    ctx->config.initial_buffer_size = out_capacity;
+    ctx->out_pending_limit = out_capacity;
+    telnetty__output_budget(ctx);
+    return ctx;
+}
+static TELNETTY_UNUSED size_t telnetty_output_pending(const telnetty_context_t* ctx) {
+    if (!ctx || !ctx->out_buffer) return 0;
+    return ctx->out_buffer->length + (ctx->out_drain ?
+        ctx->out_drain->length - ctx->out_drain->offset : 0);
+}
+static TELNETTY_UNUSED size_t telnetty_output_credit(const telnetty_context_t* ctx) {
+    if (!ctx || !ctx->out_buffer || ctx->out_failed) return 0;
+    size_t limit = ctx->out_drain ? ctx->out_pending_limit : TELNETTY_MAX_BUFFER_SIZE;
+    size_t pending = telnetty_output_pending(ctx);
+    return pending < limit ? limit - pending : 0;
+}
+static TELNETTY_UNUSED int telnetty_output_acquire(telnetty_context_t* ctx,
+    telnetty_output_view_t* view) {
+    if (!view) return -1;
+    memset(view, 0, sizeof(*view));
+    if (!ctx || !ctx->out_drain || ctx->out_failed) return -1;
+    telnetty_buffer_t* d = ctx->out_drain;
+    if (d->offset == d->length) {
+        if (!ctx->out_buffer->length) return 0;
+        telnetty_buffer_reset(d);
+        ctx->out_drain = ctx->out_buffer;
+        ctx->out_buffer = d; d = ctx->out_drain;
+        if (++ctx->out_generation == 0) ++ctx->out_generation;
+        telnetty__output_budget(ctx);
+        telnetty__out_sync(ctx);
+    }
+    view->data = d->data + d->offset;
+    view->length = d->length - d->offset;
+    view->generation = ctx->out_generation;
+    return 1;
+}
+static TELNETTY_UNUSED int telnetty_output_consume(telnetty_context_t* ctx,
+    const telnetty_output_view_t* view, size_t written) {
+    if (!ctx || !ctx->out_drain || !view) return -1;
+    telnetty_buffer_t* d = ctx->out_drain;
+    size_t remaining = d->length - d->offset;
+    if (!remaining || view->generation != ctx->out_generation ||
+        view->data != d->data + d->offset || view->length != remaining ||
+        written > remaining) return -1;
+    d->offset += written;
+    if (d->offset == d->length) telnetty_buffer_reset(d);
+    telnetty__output_budget(ctx);
+    return 0;
+}
+
+static TELNETTY_UNUSED telnetty_buffer_t* telnetty_get_output_buffer(telnetty_context_t* ctx) {
+    if (!ctx || ctx->out_drain) return NULL;
     return ctx->out_buffer;
 }
 
 static TELNETTY_UNUSED int telnetty_flush(telnetty_context_t* ctx) {
-    if (!ctx) return -1;
+    if (!ctx || ctx->out_drain) return -1;
     
     /* Reset output buffer for next batch */
     telnetty_buffer_reset(ctx->out_buffer);

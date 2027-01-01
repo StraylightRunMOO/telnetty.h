@@ -624,6 +624,7 @@ static TELNETTY_UNUSED int telnetty_mccp2_out_hook(telnetty_context_t* ctx, cons
 static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnetty_mccp2_data_t* d) {
     if (!ctx || !d || d->compressing) return;
     if (telnetty_mccp2_init(ctx, d, d->level) != 0) {
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP2 deflateInit failed");
         return;
     }
@@ -632,6 +633,7 @@ static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnet
     uint8_t start[5] = { TELNETTY_IAC, TELNETTY_SB, TELNETTY_TELOPT_MCCP2, TELNETTY_IAC, TELNETTY_SE };
     if (telnetty_buffer_append(ctx->out_buffer, start, 5) < 0) {
         telnetty_mccp2_cleanup(d);
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MCCP2 start marker append failed");
         return;
     }
@@ -648,6 +650,7 @@ static TELNETTY_UNUSED void telnetty__mccp2_end(telnetty_context_t* ctx, telnett
     size_t produced = 0;
     if (d->zlib_stream &&
         telnetty__deflate_out(ctx, d->zlib_stream, NULL, 0, Z_FINISH, &produced) < 0) {
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP2 stream finish failed");
     }
     d->compressed_bytes += produced;
@@ -954,6 +957,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telne
         return;
     }
     if (telnetty_mccp3_init(ctx, d, d->level) != 0) {
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP3 deflateInit failed");
         return;
     }
@@ -961,6 +965,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telne
     uint8_t start[5] = { TELNETTY_IAC, TELNETTY_SB, TELNETTY_TELOPT_MCCP3, TELNETTY_IAC, TELNETTY_SE };
     if (telnetty_out_write(ctx, start, 5) < 0) {
         telnetty_mccp3_cleanup(d);
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MCCP3 start marker append failed");
         return;
     }
@@ -975,6 +980,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_end(telnetty_context_t* ctx, telnett
     size_t produced = 0;
     if (d->zlib_stream &&
         telnetty__deflate_out(ctx, d->zlib_stream, NULL, 0, Z_FINISH, &produced) < 0) {
+        ctx->out_failed = true;
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP3 stream finish failed");
     }
     d->compressed_bytes += produced;

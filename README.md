@@ -140,6 +140,99 @@ for partial socket writes and must not discard unwritten bytes. A malformed
 or oversized SB is discarded through its closing IAC SE without treating
 its tail as printable data.
 
+## Terminal snapshots and stable output draining
+
+`telnetty_terminal.h` exposes a copyable, transport-neutral
+`telnetty_terminal_snapshot_t`. Its value types and semantic comparison
+helpers do not depend on the Telnet parser, so another transport can fill
+the same representation from its own evidence. Enable the adapter with
+`TELNETTY_TERMINAL_IMPLEMENTATION` alongside the core, options and MUD
+implementation macros.
+
+- Type, charset and size each have unrequested, pending, known, and
+  unavailable states. A refusal or a Q-method timeout that returns the
+  relevant direction to NO settles that dimension, but does not invent
+  evidence. A silent peer after agreeing to an option still needs a
+  transport-owned readiness deadline.
+- MTTS flags (including explicit zero), color level, feature knowledge,
+  negotiated charset, and dimensions are separate fields. Advertised UTF-8
+  support does not mean UTF-8 was selected. Terminal names do not imply
+  truecolor; no automatic terminal-name heuristics are applied. Width/height
+  zero can be a known, unspecified dimension.
+- `telnetty_terminal_snapshot(ctx, &snapshot)` copies a value. Install one
+  caller-owned `telnetty_terminal_watch_t` with `telnetty_terminal_watch`
+  to receive meaningful changes after built-in handlers (before the SE
+  event). The initial snapshot is silent; subsequent changes increment its
+  generation. Repeated identical NAWS reports do not notify.
+- Watch callbacks run synchronously on the serialized owner. Copy the
+  snapshot if you need to queue an asynchronous event. Never yield,
+  detach, destroy, or recursively mutate from the watcher callback.
+  Call `telnetty_terminal_unwatch` or destroy before releasing storage.
+
+The opt-in `telnetty_output_enable(ctx, max_pending, initial_spare)`
+interface is designed for a single writer coroutine that can suspend
+while waiting for a transport write. It swaps the producer queue with an
+empty standby buffer in constant time; the detached byte range is
+immutable across subsequent producer calls, even reallocations. The
+aggregate queued wire bytes, including unacknowledged detached bytes, are
+limited by max_pending (zero means MAX_BUFFER_SIZE).
+
+```c
+telnetty_output_view_t view;
+int rc = telnetty_output_acquire(ctx, &view);
+if (rc == 1) {
+    /* Write view.data[0..view.length) through your transport; may suspend
+     * on the owner thread. Only the sole writer may perform this step.
+     * Then acknowledge exactly the bytes accepted by that transport. */
+    /* telnetty_output_consume(ctx, &view, actual_written); */
+}
+```
+
+Acquire returns 1 (nonempty), 0 (empty), or -1 (misuse/retired stream).
+Reacquire after each positive acknowledgement. A short write advances an
+offset, never compacts the remaining bytes; invalid/stale acknowledgements
+fail unchanged. Generation plus pointer and remaining length validate the
+view. The transport owns retries, cancellation, wakeups and teardown.
+Do not destroy the context while a transport still holds its view. All
+Telnetty calls must run on the same serialized owner; this is not an
+atomic or multi-threaded queue.
+
+`telnetty_output_pending` and `telnetty_output_credit` report the total
+backlog and remaining wire-byte budget. Plain frames that exceed credit
+fail atomically; retry only after draining. Stateful output failure
+(`telnetty_output_failed`) requires retiring the stream, including a
+failed compression transition; compression cannot roll back. If parsing
+returns negative, retire rather than replaying a partly consumed input.
+A control reply that cannot be queued can also require dropping the
+connection; application writers should reserve room for protocol traffic.
+Legacy get_output_buffer/flush are unavailable in opted-in mode, and
+external code must not mutate or retain the producer buffer directly.
+
+For bounded scratch memory, `telnetty_create_fixed` borrows two exclusive
+output arrays (each out_capacity bytes) and an SB array (sb_capacity).
+The aggregate backlog is out_capacity, not twice that. Scratch arrays
+must be nonoverlapping and outlive the context. Descriptor, context,
+option and compression metadata still allocate, but plain payload enqueue,
+parse scratch, acquire and acknowledge do not allocate after creation.
+A fixed SB payload exceeding scratch capacity is discarded through SE.
+Dynamic queues may each retain their high-water capacity (up to twice
+the configured backlog in total, plus existing initialization capacity).
+
+### Drain microbenchmark
+
+```sh
+cc -std=c99 -O3 -march=native -Wall -Wextra -Wpedantic -Werror \
+   -Iinclude benchmarks/bench_output_drain.c -o bench_output_drain
+./bench_output_drain
+```
+
+This compares conventional contiguous-buffer tail compaction after a
+partial write against the detached drain API. It uses 64 KiB batches,
+256 iterations, five alternating trials, and synthetic acknowledgement
+sizes; it includes encoding and checksum reads, but no real socket or
+coroutine scheduling. An application which already maintains a safe
+offset instead of compaction will not see the same speedup.
+
 ## Build and tests
 
 You need a C99 compiler. CMake 3.10 or newer builds the project. zlib enables compression; libuv is only needed for the libuv server example. The optional Suspenders example needs a C11 compiler and the two external headers described below. None of this is exotic. If it fails to build, the problem is probably local.
