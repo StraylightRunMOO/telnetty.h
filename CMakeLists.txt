@@ -166,7 +166,7 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
 
-    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended test_capability_readiness test_terminal_drain)
+    foreach(test basic test_comprehensive test_qmethod test_protocols test_extended test_capability_readiness test_terminal_drain test_output_flow)
         telnetty_program(${test} tests/${test}.c)
         add_test(NAME ${test} COMMAND ${test})
     endforeach()

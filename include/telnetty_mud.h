@@ -1237,7 +1237,7 @@ static TELNETTY_UNUSED int telnetty_msdp_send(
     }
     
     /* Send subnegotiation */
-    int result = telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_MSDP, buffer, offset);
+    int result = telnetty__send_application_sb(ctx, TELNETTY_TELOPT_MSDP, buffer, offset);
 
     TELNETTY_MUD_FREE(buffer);
 
@@ -1536,7 +1536,7 @@ static TELNETTY_UNUSED int telnetty_gmcp_send(
         offset += data_len;
     }
 
-    int result = telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_GMCP, buffer, offset);
+    int result = telnetty__send_application_sb(ctx, TELNETTY_TELOPT_GMCP, buffer, offset);
 
     TELNETTY_MUD_FREE(buffer);
 
@@ -2474,7 +2474,7 @@ static TELNETTY_UNUSED int telnetty_atcp_send(
         buf[off++] = ' ';
         memcpy(buf + off, payload, payload_len); off += payload_len;
     }
-    int r = telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_ATCP, buf, off);
+    int r = telnetty__send_application_sb(ctx, TELNETTY_TELOPT_ATCP, buf, off);
     TELNETTY_MUD_FREE(buf);
     return r;
 }
@@ -2673,7 +2673,7 @@ static TELNETTY_UNUSED int telnetty_zmp_send(
             buf[off++] = 0;
         }
     }
-    int r = telnetty_send_subnegotiation(ctx, TELNETTY_TELOPT_ZMP, buf, off);
+    int r = telnetty__send_application_sb(ctx, TELNETTY_TELOPT_ZMP, buf, off);
     TELNETTY_MUD_FREE(buf);
     return r;
 }

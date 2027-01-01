@@ -366,6 +366,34 @@ struct telnetty_buffer {
 
 typedef struct { const uint8_t* data; size_t length; uint64_t generation; } telnetty_output_view_t;
 
+/* Admission class is independent of wire order: both share the same FIFO. */
+typedef enum {
+    TELNETTY_OUTPUT_APPLICATION = 0,
+    TELNETTY_OUTPUT_PROTOCOL = 1
+} telnetty_output_class_t;
+typedef enum {
+    TELNETTY_OUTPUT_OK = 0,
+    TELNETTY_OUTPUT_WOULD_BLOCK,
+    TELNETTY_OUTPUT_TOO_LARGE,
+    TELNETTY_OUTPUT_NO_MEMORY,
+    TELNETTY_OUTPUT_INVALID,
+    TELNETTY_OUTPUT_FATAL
+} telnetty_output_status_t;
+typedef struct {
+    telnetty_output_status_t status;
+    size_t wire_bytes; /* Actual added wire bytes on success, including filter output. */
+    size_t needed;     /* On WOULD_BLOCK: minimum credit to arm (plain: exact). */
+} telnetty_output_result_t;
+enum {
+    TELNETTY_OUTPUT_HIGH = 1u,
+    TELNETTY_OUTPUT_LOW = 2u,
+    TELNETTY_OUTPUT_WRITABLE = 4u,
+    TELNETTY_OUTPUT_FAILED = 8u
+};
+typedef void (*telnetty_output_flow_callback_t)(
+    telnetty_context_t* ctx, unsigned events, void* user_data);
+
+
 /* ============================================================================
  * Option Management
  * ============================================================================ */
@@ -505,6 +533,11 @@ struct telnetty_context {
     telnetty_buffer_t* out_drain;        /**< Detached/standby buffer, NULL in legacy mode */
     size_t out_pending_limit;            /**< Aggregate wire backlog bound */
     uint64_t out_generation;
+    size_t out_app_limit;    /**< Nonzero enables reserve and hysteresis */
+    size_t out_high, out_low, out_wait_wire;
+    bool out_paused, out_failure_notified;
+    telnetty_output_flow_callback_t out_flow_cb;
+    void* out_flow_data;
     void (*terminal_observer)(struct telnetty_context*, uint8_t, void*);
     void* terminal_observer_data;
 };
@@ -706,6 +739,33 @@ static TELNETTY_UNUSED telnetty_context_t* telnetty_create_fixed(
  * owner thread. Invalid context returns zero. */
 static TELNETTY_UNUSED size_t telnetty_output_pending(const telnetty_context_t* ctx);
 static TELNETTY_UNUSED size_t telnetty_output_credit(const telnetty_context_t* ctx);
+/* Configure once, on an empty drain-mode queue. Require reserve < capacity
+ * and low < high <= capacity - reserve. Callback/user_data are borrowed
+ * until destroy; may be NULL (polling). Owner thread only. Callback is
+ * synchronous, may query queue state, must not mutate, yield, or destroy.
+ * 0 success, -1 invalid, unchanged. No allocation. */
+static TELNETTY_UNUSED int telnetty_output_flow_configure(telnetty_context_t* ctx,
+    size_t reserve, size_t high, size_t low, telnetty_output_flow_callback_t cb, void* user_data);
+/* Writable application credit (zero when hysteresis-paused or fatal).
+ * Existing output_credit continues to mean total protocol credit. */
+static TELNETTY_UNUSED size_t telnetty_output_application_credit(const telnetty_context_t* ctx);
+/* One owner-thread, one-shot application waiter. min_wire > 0.
+ * 1 = already ready (do not park); 0 = armed; -1 = invalid, fatal,
+ * impossible or another waiter armed. Cancel on task cancellation.
+ * WRITABLE is an edge, not a reservation: retry admission after waking.
+ * FAILED also clears the waiter. Scheduler owns coroutine lifetime. */
+static TELNETTY_UNUSED int telnetty_output_arm(telnetty_context_t* ctx, size_t min_wire);
+static TELNETTY_UNUSED void telnetty_output_cancel_wait(telnetty_context_t* ctx);
+/* Typed send: all-or-nothing for plain frames; nonaliasing caller input
+ * borrowed only during call. No allocation on fixed queues. A filter
+ * failure is terminal, never retry; stateful expansion is not predictable.
+ * On WOULD_BLOCK no bytes/state changed; needed is for application arm.
+ * Use application-class SB for bulk structured messages. */
+static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send(telnetty_context_t* ctx,
+    const uint8_t* data, size_t length);
+static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send_sb(telnetty_context_t* ctx,
+    uint8_t option, const uint8_t* data, size_t length, telnetty_output_class_t cls);
+
 /* True means retire the stream; a stateful filter cannot roll back. */
 static inline bool telnetty_output_failed(const telnetty_context_t* ctx) {
     return !ctx || ctx->out_failed;
@@ -1174,6 +1234,9 @@ static inline void telnetty__out_sync(telnetty_context_t* ctx) {
     ctx->out_checked_len = ctx->out_buffer ? ctx->out_buffer->length : 0;
 }
 
+/* Call only at a complete queue mutation, after restoring full credit. */
+static TELNETTY_UNUSED void telnetty__flow_refresh(telnetty_context_t* ctx);
+
 /* All outbound bytes go through here so MCCP can wrap the stream. The only
  * other legitimate out_buffer writers are the out_hook itself and the
  * uncompressed MCCP2 start marker written just before the hook goes in.
@@ -1261,8 +1324,9 @@ static TELNETTY_UNUSED int telnetty_send_negotiate_raw(
     uint8_t option
 ) {
     uint8_t sequence[3] = { TELNETTY_IAC, command, option };
-    if (telnetty_out_write(ctx, sequence, 3) != 3)
-        return -1;
+    int rc = telnetty_out_write(ctx, sequence, 3);
+    if (ctx && ctx->out_app_limit) telnetty__flow_refresh(ctx);
+    if (rc != 3) return -1;
     ctx->stats.bytes_sent += 3;
     ctx->stats.commands_sent++;
     return 0;
@@ -2010,7 +2074,7 @@ static TELNETTY_UNUSED int telnetty__plain_frame(telnetty_context_t* ctx,
     return (int)wire;
 }
 
-static TELNETTY_UNUSED int telnetty_send(
+static TELNETTY_UNUSED int telnetty__send_encoded(
     telnetty_context_t* ctx,
     const uint8_t* TELNETTY_RESTRICT data,
     size_t length
@@ -2066,9 +2130,9 @@ static TELNETTY_UNUSED int telnetty_send_command(telnetty_context_t* ctx, uint8_
     
     uint8_t sequence[2] = { TELNETTY_IAC, command };
     
-    if (telnetty_out_write(ctx, sequence, 2) < 0) {
-        return -1;
-    }
+    int rc = telnetty_out_write(ctx, sequence, 2);
+    if (ctx->out_app_limit) telnetty__flow_refresh(ctx);
+    if (rc < 0) return -1;
     
     ctx->stats.bytes_sent += 2;
     
@@ -2205,7 +2269,7 @@ static TELNETTY_UNUSED int telnetty_send_option(
     return 0;
 }
 
-static TELNETTY_UNUSED int telnetty_send_subnegotiation(
+static TELNETTY_UNUSED int telnetty__sb_encoded(
     telnetty_context_t* ctx,
     uint8_t option,
     const uint8_t* data,
@@ -2222,7 +2286,7 @@ static TELNETTY_UNUSED int telnetty_send_subnegotiation(
     }
     
     /* Send data with IAC escaping */
-    if (telnetty_send(ctx, data, length) < 0) {
+    if (telnetty__send_encoded(ctx, data, length) < 0) {
         return -1;
     }
     
@@ -2235,6 +2299,110 @@ static TELNETTY_UNUSED int telnetty_send_subnegotiation(
     ctx->stats.bytes_sent += 5; /* IAC+SB+opt + IAC+SE */
     
     return 0;
+}
+
+/* Exact plain-wire size; only on admission failure (not the hot path). */
+static inline size_t telnetty__wire_needed(const uint8_t* data, size_t length, bool sb) {
+    size_t n = length + (sb ? 5u : 0u);
+    while (length) {
+        const uint8_t* iac = (const uint8_t*)memchr(data, TELNETTY_IAC, length);
+        if (!iac) break;
+        size_t step = (size_t)(iac - data) + 1u;
+        ++n; data += step; length -= step;
+    }
+    return n;
+}
+
+/* The legacy result counts escaped bytes before filtering, not wire bytes.
+ * Keep it alongside the typed result rather than changing its contract. */
+static TELNETTY_UNUSED telnetty_output_result_t telnetty__send_admitted(
+    telnetty_context_t* ctx, const uint8_t* data, size_t length, bool sb,
+    uint8_t option, telnetty_output_class_t cls, int* legacy) {
+    telnetty_output_result_t r = { TELNETTY_OUTPUT_INVALID, 0, 0 };
+    *legacy = -1;
+    if (!ctx || !ctx->out_buffer || (!data && length) ||
+        length > (size_t)INT_MAX / 2u - 5u ||
+        (sb && length > TELNETTY_MAX_SB_LENGTH) ||
+        (cls != TELNETTY_OUTPUT_APPLICATION && cls != TELNETTY_OUTPUT_PROTOCOL)) return r;
+    if (ctx->out_failed) { r.status = TELNETTY_OUTPUT_FATAL; return r; }
+    if (!sb && !length) { r.status = TELNETTY_OUTPUT_OK; *legacy = 0; return r; }
+
+    telnetty_buffer_t* b = ctx->out_buffer;
+    bool app = ctx->out_app_limit && cls == TELNETTY_OUTPUT_APPLICATION;
+    size_t cap = app ? ctx->out_app_limit :
+        (ctx->out_drain ? ctx->out_pending_limit : telnetty__buffer_limit(b));
+    size_t pending = telnetty_output_pending(ctx);
+    size_t credit = pending < cap ? cap - pending : 0;
+    size_t before = b->length, saved = b->limit;
+    bool blocked = (app && ctx->out_paused) || !credit;
+
+    /* A filtered frame cannot predict its wire size. Scope the actual
+     * append budget so even a failed filter cannot consume the reserve. */
+    if (!blocked) {
+        if (app) b->limit = before + credit;
+        int rc = sb ? telnetty__sb_encoded(ctx, option, data, length) :
+            telnetty__send_encoded(ctx, data, length);
+        if (app) b->limit = saved;
+        if (rc >= 0) {
+            r.status = TELNETTY_OUTPUT_OK;
+            r.wire_bytes = b->length - before;
+            *legacy = rc;
+        } else if (ctx->out_failed) {
+            r.status = TELNETTY_OUTPUT_FATAL;
+        } else if (!ctx->out_hook) {
+            size_t need = length > cap ? length : telnetty__wire_needed(data,length,sb);
+            if (need > cap) r.status = TELNETTY_OUTPUT_TOO_LARGE;
+            else if (need > credit) { r.status = TELNETTY_OUTPUT_WOULD_BLOCK; r.needed = need; }
+            else r.status = TELNETTY_OUTPUT_NO_MEMORY;
+        } else {
+            /* No retry following any attempted stateful filter write. */
+            ctx->out_failed = true;
+            r.status = TELNETTY_OUTPUT_FATAL;
+        }
+    } else {
+        size_t need = ctx->out_hook ? 1u :
+            (length > cap ? length : telnetty__wire_needed(data,length,sb));
+        if (need > cap) r.status = TELNETTY_OUTPUT_TOO_LARGE;
+        else { r.status = TELNETTY_OUTPUT_WOULD_BLOCK; r.needed = need; }
+    }
+    if (ctx->out_app_limit) telnetty__flow_refresh(ctx);
+    return r;
+}
+
+static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send(
+    telnetty_context_t* ctx, const uint8_t* data, size_t length) {
+    int rc;
+    return telnetty__send_admitted(ctx,data,length,false,0,TELNETTY_OUTPUT_APPLICATION,&rc);
+}
+static TELNETTY_UNUSED telnetty_output_result_t telnetty_output_send_sb(
+    telnetty_context_t* ctx, uint8_t option, const uint8_t* data, size_t length,
+    telnetty_output_class_t cls) {
+    int rc;
+    return telnetty__send_admitted(ctx,data,length,true,option,cls,&rc);
+}
+static TELNETTY_UNUSED int telnetty_send(telnetty_context_t* ctx,
+    const uint8_t* TELNETTY_RESTRICT data, size_t length) {
+    if (!ctx || !ctx->out_app_limit) return telnetty__send_encoded(ctx,data,length);
+    int rc;
+    (void)telnetty__send_admitted(ctx,data,length,false,0,TELNETTY_OUTPUT_APPLICATION,&rc);
+    return rc;
+}
+/* Legacy subnegotiations are protocol traffic. Bulk application SB must
+ * use the class-aware API to honor the reserve. */
+static TELNETTY_UNUSED int telnetty_send_subnegotiation(telnetty_context_t* ctx,
+    uint8_t option, const uint8_t* data, size_t length) {
+    if (!ctx || !ctx->out_app_limit) return telnetty__sb_encoded(ctx,option,data,length);
+    int rc;
+    (void)telnetty__send_admitted(ctx,data,length,true,option,TELNETTY_OUTPUT_PROTOCOL,&rc);
+    return rc;
+}
+
+/* Legacy bulk helpers retain their int result while sharing the app lane. */
+static TELNETTY_UNUSED int telnetty__send_application_sb(telnetty_context_t* ctx,
+    uint8_t option, const uint8_t* data, size_t length) {
+    if (!ctx || !ctx->out_app_limit) return telnetty__sb_encoded(ctx,option,data,length);
+    return telnetty_output_send_sb(ctx,option,data,length,TELNETTY_OUTPUT_APPLICATION).status ==
+        TELNETTY_OUTPUT_OK ? 0 : -1;
 }
 
 static TELNETTY_UNUSED int telnetty_register_option(
@@ -2336,6 +2504,58 @@ static TELNETTY_UNUSED size_t telnetty_output_credit(const telnetty_context_t* c
     size_t pending = telnetty_output_pending(ctx);
     return pending < limit ? limit - pending : 0;
 }
+static TELNETTY_UNUSED size_t telnetty_output_application_credit(const telnetty_context_t* ctx) {
+    if (!ctx || ctx->out_failed || ctx->out_paused) return 0;
+    if (!ctx->out_app_limit) return telnetty_output_credit(ctx);
+    size_t n = telnetty_output_pending(ctx);
+    return n < ctx->out_app_limit ? ctx->out_app_limit - n : 0;
+}
+static TELNETTY_UNUSED void telnetty__flow_refresh(telnetty_context_t* ctx) {
+    if (!ctx || !ctx->out_app_limit) return;
+    unsigned events = 0;
+    if (ctx->out_failed) {
+        if (!ctx->out_failure_notified) {
+            ctx->out_failure_notified = true;
+            ctx->out_wait_wire = 0;
+            events = TELNETTY_OUTPUT_FAILED;
+        }
+    } else {
+        size_t pending = telnetty_output_pending(ctx);
+        if (!ctx->out_paused && pending >= ctx->out_high) {
+            ctx->out_paused = true;
+            events |= TELNETTY_OUTPUT_HIGH;
+        } else if (ctx->out_paused && pending <= ctx->out_low) {
+            ctx->out_paused = false;
+            events |= TELNETTY_OUTPUT_LOW;
+        }
+        if (ctx->out_wait_wire && !ctx->out_paused &&
+            pending <= ctx->out_app_limit - ctx->out_wait_wire) {
+            ctx->out_wait_wire = 0;
+            events |= TELNETTY_OUTPUT_WRITABLE;
+        }
+    }
+    if (events && ctx->out_flow_cb) ctx->out_flow_cb(ctx,events,ctx->out_flow_data);
+}
+static TELNETTY_UNUSED int telnetty_output_flow_configure(telnetty_context_t* ctx,
+    size_t reserve, size_t high, size_t low, telnetty_output_flow_callback_t cb, void* user_data) {
+    if (!ctx || !ctx->out_drain || ctx->out_app_limit || ctx->out_failed ||
+        telnetty_output_pending(ctx) || reserve >= ctx->out_pending_limit ||
+        high > ctx->out_pending_limit - reserve || low >= high) return -1;
+    ctx->out_app_limit = ctx->out_pending_limit - reserve;
+    ctx->out_high = high; ctx->out_low = low;
+    ctx->out_flow_cb = cb; ctx->out_flow_data = user_data;
+    return 0;
+}
+static TELNETTY_UNUSED int telnetty_output_arm(telnetty_context_t* ctx, size_t min_wire) {
+    if (!ctx || !ctx->out_app_limit || !ctx->out_flow_cb || ctx->out_failed ||
+        !min_wire || min_wire > ctx->out_app_limit || ctx->out_wait_wire) return -1;
+    if (telnetty_output_application_credit(ctx) >= min_wire) return 1;
+    ctx->out_wait_wire = min_wire;
+    return 0;
+}
+static TELNETTY_UNUSED void telnetty_output_cancel_wait(telnetty_context_t* ctx) {
+    if (ctx) ctx->out_wait_wire = 0;
+}
 static TELNETTY_UNUSED int telnetty_output_acquire(telnetty_context_t* ctx,
     telnetty_output_view_t* view) {
     if (!view) return -1;
@@ -2367,6 +2587,7 @@ static TELNETTY_UNUSED int telnetty_output_consume(telnetty_context_t* ctx,
     d->offset += written;
     if (d->offset == d->length) telnetty_buffer_reset(d);
     telnetty__output_budget(ctx);
+    if (written && ctx->out_app_limit) telnetty__flow_refresh(ctx);
     return 0;
 }
 

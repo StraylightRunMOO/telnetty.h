@@ -204,7 +204,7 @@ fail atomically; retry only after draining. Stateful output failure
 failed compression transition; compression cannot roll back. If parsing
 returns negative, retire rather than replaying a partly consumed input.
 A control reply that cannot be queued can also require dropping the
-connection; application writers should reserve room for protocol traffic.
+connection; enable the flow policy below to reserve room for protocol traffic.
 Legacy get_output_buffer/flush are unavailable in opted-in mode, and
 external code must not mutate or retain the producer buffer directly.
 
@@ -217,6 +217,92 @@ parse scratch, acquire and acknowledge do not allocate after creation.
 A fixed SB payload exceeding scratch capacity is discarded through SE.
 Dynamic queues may each retain their high-water capacity (up to twice
 the configured backlog in total, plus existing initialization capacity).
+
+### Backpressure and protocol reserve
+
+After enabling drain mode (or constructing a fixed context), configure an
+empty queue once:
+
+```c
+/* 64 KiB aggregate capacity, 4 KiB reserved for protocol traffic;
+ * stop application admission at 48 KiB, reopen at 16 KiB. */
+telnetty_output_flow_configure(ctx, 4096, 49152, 16384,
+                               on_flow_event, scheduler_data);
+```
+
+Check the return code. The hard application cap is capacity minus reserve;
+high and low govern admission hysteresis over the **aggregate** pending
+wire bytes, including the detached lease. A single atomic frame may cross
+high but never the hard application cap. Once high is reached, application
+admission stops until pending falls to or below low. Protocol frames
+continue to use all remaining capacity. There is one ordered wire FIFO:
+reserve is admission headroom, not priority scheduling or a guarantee
+that arbitrarily many control replies will fit. Credit returns only when
+the writer acknowledges actual transport progress.
+
+- `telnetty_output_send` returns a typed status: OK, WOULD_BLOCK,
+  TOO_LARGE, NO_MEMORY, INVALID, or FATAL. Successful plain frames report
+  their exact encoded wire length; WOULD_BLOCK reports the exact needed
+  credit, including escaped IAC and SB framing. Oversized plain frames
+  must be split or rejected, not parked. OOM is not flow control.
+- `telnetty_output_send_sb(..., TELNETTY_OUTPUT_APPLICATION)` charges
+  bulk structured messages to the application budget. Legacy
+  `telnetty_send` also honors application pressure; legacy generic SB
+  is protocol-class by default, as are WILL/WONT/DO/DONT, IAC commands,
+  TTYPE and MSSP status responses. The existing GMCP/MSDP data,
+  ATCP and ZMP send helpers use application admission; they retain their
+  legacy integer return values. Use the typed SB API when the caller
+  needs an exact retry threshold.
+- `telnetty_output_credit` remains total protocol credit;
+  `telnetty_output_application_credit` is zero when paused or fatal.
+  All credits are instantaneous, not independent reservations.
+
+**Coroutine integration:** keep one logical application producer (or
+serialize multiple producers above this API). When a typed application
+send returns WOULD_BLOCK, call `telnetty_output_arm(ctx, result.needed)`
+on the serialized owner. A return of 1 means retry immediately; 0 means
+the one-shot waiter was armed; -1 means invalid, impossible, fatal or
+already armed. Park only after publishing the waiter/continuation to your
+scheduler. Do not yield between taking the result and arming, or between
+arming and publishing the park unless the scheduler provides a latched
+wake. The writer continues independently.
+
+The callback receives a bitmask of HIGH, LOW, WRITABLE and FAILED. HIGH
+and LOW are once per transition; WRITABLE is once per arm and requires
+both an open gate and enough credit for the requested frame. It may occur
+later than LOW, or without either watermark transition. A notification is
+not a reservation; retry admission when resumed. The callback may read
+queue state and enqueue a runnable continuation, but must not reenter,
+yield, mutate the context or destroy it. Cancel an abandoned waiter with
+`telnetty_output_cancel_wait`; cancel/join the transport and producer
+before destroying the context. No callback runs merely because a
+context is destroyed. Callback storage remains caller-owned.
+
+**Filtered output:** the application cap also bounds writes from an
+outbound filter, including MCCP. A paused/zero-credit filtered send can
+return WOULD_BLOCK before invoking the filter (needed=1, not a prediction
+of compressed size). If a filter has begun consuming input and fails,
+FATAL retires the stream and wakes the scheduler with FAILED; never retry
+that frame. A compressed frame may expand or fail even when the gate is
+open. Transactional filter admission and compression transition budgets
+are separate future work; do not assume this policy alone supplies
+lossless resumable MCCP under tight credit.
+
+### Flow microbenchmark
+
+```sh
+cc -std=c99 -O3 -march=native -Wall -Wextra -Wpedantic -Werror \
+   -Iinclude benchmarks/bench_output_flow.c -o bench_output_flow
+./bench_output_flow
+```
+
+The synthetic workload sends 64 MiB in 1 KiB application frames, with
+the 64/4/48/16 KiB policy above, a NOP every 128 acknowledgements, and
+64-, 512- or 4096-byte short writes. Both implementations use the same
+flow policy; one retries after every acknowledgement, the other only
+on an armed credit notification. Five alternating trials, fixed scratch,
+no socket or coroutine scheduler in the timed region. Measure real
+end-to-end latency separately.
 
 ### Drain microbenchmark
 

@@ -625,6 +625,7 @@ static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnet
     if (!ctx || !d || d->compressing) return;
     if (telnetty_mccp2_init(ctx, d, d->level) != 0) {
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP2 deflateInit failed");
         return;
     }
@@ -634,12 +635,14 @@ static TELNETTY_UNUSED void telnetty_mccp2_begin(telnetty_context_t* ctx, telnet
     if (telnetty_buffer_append(ctx->out_buffer, start, 5) < 0) {
         telnetty_mccp2_cleanup(d);
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MCCP2 start marker append failed");
         return;
     }
     ctx->stats.bytes_sent += 5;
     d->enabled = true;
     telnetty_set_out_hook(ctx, telnetty_mccp2_out_hook);
+    telnetty__flow_refresh(ctx);
 }
 
 /* End our outbound stream with Z_FINISH so the client sees Z_STREAM_END
@@ -651,6 +654,7 @@ static TELNETTY_UNUSED void telnetty__mccp2_end(telnetty_context_t* ctx, telnett
     if (d->zlib_stream &&
         telnetty__deflate_out(ctx, d->zlib_stream, NULL, 0, Z_FINISH, &produced) < 0) {
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP2 stream finish failed");
     }
     d->compressed_bytes += produced;
@@ -659,6 +663,7 @@ static TELNETTY_UNUSED void telnetty__mccp2_end(telnetty_context_t* ctx, telnett
     d->compressing = false;
     if (ctx->out_hook == telnetty_mccp2_out_hook)
         telnetty_set_out_hook(ctx, NULL);
+    telnetty__flow_refresh(ctx);
 }
 
 static TELNETTY_UNUSED void telnetty__mccp2_stop_inflate(telnetty_context_t* ctx, telnetty_mccp2_data_t* d) {
@@ -958,6 +963,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telne
     }
     if (telnetty_mccp3_init(ctx, d, d->level) != 0) {
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP3 deflateInit failed");
         return;
     }
@@ -966,12 +972,14 @@ static TELNETTY_UNUSED void telnetty__mccp3_begin(telnetty_context_t* ctx, telne
     if (telnetty_out_write(ctx, start, 5) < 0) {
         telnetty_mccp3_cleanup(d);
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_ALLOC, "MCCP3 start marker append failed");
         return;
     }
     ctx->stats.bytes_sent += 5;
     d->compressing = true;
     telnetty_set_out_hook(ctx, telnetty__mccp3_out_hook);
+    telnetty__flow_refresh(ctx);
 }
 
 static TELNETTY_UNUSED void telnetty__mccp3_end(telnetty_context_t* ctx, telnetty_mccp3_data_t* d) {
@@ -981,6 +989,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_end(telnetty_context_t* ctx, telnett
     if (d->zlib_stream &&
         telnetty__deflate_out(ctx, d->zlib_stream, NULL, 0, Z_FINISH, &produced) < 0) {
         ctx->out_failed = true;
+        telnetty__flow_refresh(ctx);
         telnetty_report_error(ctx, TELNETTY_ERR_COMPRESSION, "MCCP3 stream finish failed");
     }
     d->compressed_bytes += produced;
@@ -989,6 +998,7 @@ static TELNETTY_UNUSED void telnetty__mccp3_end(telnetty_context_t* ctx, telnett
     d->compressing = false;
     if (ctx->out_hook == telnetty__mccp3_out_hook)
         telnetty_set_out_hook(ctx, NULL);
+    telnetty__flow_refresh(ctx);
 }
 
 static TELNETTY_UNUSED void telnetty__mccp3_stop_inflate(telnetty_context_t* ctx, telnetty_mccp3_data_t* d) {
